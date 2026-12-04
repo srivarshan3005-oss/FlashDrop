@@ -23,8 +23,8 @@ export interface HistoryEntry {
   durationMs?: number;
 }
 
-const SETTINGS_KEY = 'flashdrop.settings.v2';
-const LEGACY_SETTINGS_KEY = 'flashdrop.settings.v1';
+const SETTINGS_KEY = 'flashdrop.settings.v3';
+const LEGACY_SETTINGS_KEYS = ['flashdrop.settings.v2', 'flashdrop.settings.v1'] as const;
 const HISTORY_KEY = 'flashdrop.history.v1';
 const MAX_ENTRIES = 200;
 
@@ -48,7 +48,7 @@ export function loadSettings(): Settings {
   if (!s) return def;
   try {
     const current = s.getItem(SETTINGS_KEY);
-    const legacy = current === null ? s.getItem(LEGACY_SETTINGS_KEY) : null;
+    const legacy = current === null ? LEGACY_SETTINGS_KEYS.map((key) => s.getItem(key)).find((value) => value !== null) ?? null : null;
     const o = JSON.parse(current ?? legacy ?? 'null') as Partial<Settings> | null;
     if (!o) {
       saveSettings(def);
@@ -57,8 +57,8 @@ export function loadSettings(): Settings {
     const settings: Settings = {
       deviceName: typeof o.deviceName === 'string' && o.deviceName.trim() ? o.deviceName.slice(0, 40) : def.deviceName,
       theme: o.theme === 'light' || o.theme === 'dark' ? o.theme : 'system',
-      // First-run migration: enable STUN by default so phones and laptops on different networks can connect.
-      // A user can still turn it off; that preference is saved in the v2 key.
+      // Migration to v3 enables public STUN by default for existing installs as well as new ones.
+      // Users can turn it off again; their choice is saved in the v3 key.
       useStun: current === null ? true : o.useStun === true,
       chunkKiB: [16, 32, 64, 128, 256].includes(o.chunkKiB as number) ? (o.chunkKiB as number) : 64,
       historyDays: [0, 1, 7, 30, 365].includes(o.historyDays as number) ? (o.historyDays as number) : 30,
