@@ -11,7 +11,7 @@ async function open(browser: Browser, path: string) {
   // Force the in-memory save fallback: native save dialogs cannot be driven in automation.
   await ctx.addInitScript(() => {
     // Loopback browser tests should exercise host candidates only; real devices default to public STUN.
-    localStorage.setItem('flashdrop.settings.v2', JSON.stringify({ deviceName: 'E2E device', theme: 'system', useStun: false, chunkKiB: 64, historyDays: 30 }));
+    localStorage.setItem('flashdrop.settings.v3', JSON.stringify({ deviceName: 'E2E device', theme: 'system', useStun: false, chunkKiB: 64, historyDays: 30 }));
     delete (window as unknown as Record<string, unknown>).showSaveFilePicker;
     delete (window as unknown as Record<string, unknown>).showDirectoryPicker;
   });
