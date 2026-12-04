@@ -147,7 +147,7 @@ export function receiveScreen(): Screen {
   const w = wire();
   const status = h('p', { class: 'label', role: 'status' });
   const restartBtn = h('button', { class: 'btn ghost', onclick: () => { endSession(); update(); } }, 'Start over');
-  const step2 = h('div', { class: 'panel stack' }, h('div', { class: 'row spread' }, h('h2', null, 'Give this reply to the sender'), restartBtn), w.el, status, h('p', { class: 'muted' }, 'Show this QR to the sender’s camera or send them the code. Keep this page open.'), code.el);
+  const step2 = h('div', { class: 'panel stack' }, h('div', { class: 'row spread' }, h('h2', null, 'Give this reply to the sender'), restartBtn), w.el, status, h('p', { class: 'muted' }, 'Show this QR to the sender’s camera. Keep this page open.'), code.el);
 
   const verify = h('div', { class: 'verify' });
   const reqFrom = h('p', { class: 'label' });
@@ -375,9 +375,9 @@ export function helpScreen(): Screen {
   return { el: page('Help', 'Common problems and what to try.',
     h('div', null,
       q('The devices will not connect', 'Put both devices on the same Wi-Fi or connect one to the other’s hotspot. If they are on different networks, turn on “Use public STUN servers” in Settings on both devices. Some networks (many mobile carriers, schools and offices) block direct connections, and without a relay server FlashDrop cannot get around that.'),
-      q('My code says it expired or is damaged', 'Codes last 10 minutes and must be copied in full. Chat apps sometimes cut long text, so try the QR code instead, or start over on the sender’s device.'),
-      q('The QR code will not scan', 'Enlarge the QR code, raise screen brightness, and hold the camera steady. You can always copy and paste the code instead.'),
-      q('The camera does not start', 'Allow camera access for this site in your browser settings. Scanning needs a secure page (https) and a device camera.'),
+      q('My QR code expired or will not scan', 'QR codes last 10 minutes. Start over to create a fresh QR code. Increase screen brightness, enlarge the QR, and hold the camera steady.'),
+      q('The QR code will not scan', 'Enlarge the QR code, raise screen brightness, clean the camera lens, and hold the camera steady. Make sure the browser has camera permission.'),
+      q('The camera does not start', 'Allow camera access for this site in your browser settings. QR-only pairing requires a working camera and a secure page (https).'),
       q('Large files fail on my phone', 'Safari and most mobile browsers cannot stream to disk, so the received file is held in memory. FlashDrop refuses transfers larger than that limit. Receive big files with Chrome or Edge on a computer.'),
       q('Can I resume after a dropped connection?', 'No. A partial transfer cannot resume. Pair again and resend the files.'),
       q('Does it work offline?', 'After the first visit the app opens without internet. Sending between two devices on the same Wi-Fi works without internet access, as long as STUN is off.'),
