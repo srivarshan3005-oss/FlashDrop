@@ -233,7 +233,7 @@ export function pairScreen(): Screen {
     status.append(h('h2', null, 'Current connection'));
     status.append(s ? h('p', null, `${s.role === 'send' ? 'Sending' : 'Receiving'}: ${s.peerState === 'connected' ? `connected to ${s.peer.peerName}` : s.peerState === 'failed' ? `failed. ${s.error}` : 'waiting to connect'}.`) : h('p', { class: 'muted' }, 'No connection yet. Start with Send or Receive.'));
     if (s) status.append(h('div', { class: 'row' }, h('a', { class: 'btn', href: s.role === 'send' ? '#/send' : '#/receive' }, 'Open'), h('button', { class: 'btn danger', onclick: () => endSession() }, 'Disconnect')));
-    stun.textContent = state.settings.useStun ? 'Public STUN servers are on: devices on different networks can often connect, and the STUN provider sees your IP address.' : 'Local-network mode: both devices should be on the same Wi-Fi, hotspot or LAN. No third party is contacted.';
+    stun.textContent = state.settings.useStun ? 'Public STUN servers are on: devices on different networks can often connect, and the STUN provider sees your IP address.' : 'Public STUN is off: both devices must be on the same Wi-Fi, hotspot or LAN. No third party is contacted.';
   };
   const el = page('Pair devices', 'Pair devices by scanning QR codes. No manual codes or server are involved.',
     h('ol', { class: 'steps' },
@@ -351,7 +351,7 @@ export function settingsScreen(): Screen {
     h('div', { class: 'panel stack' },
       field('set-name', 'Device name', name, 'Shown to the other person when you connect.'),
       field('set-theme', 'Theme', theme, 'Your choice is remembered on this device.'),
-      h('div', { class: 'switch' }, stun, h('div', null, h('label', { for: 'set-stun', class: 'label' }, 'Use public STUN servers'), h('p', { class: 'muted small' }, 'Helps devices on different networks find each other. It contacts Google and Cloudflare STUN servers, which see your IP address but never your files. Off by default. Turn it on for both devices.'))),
+      h('div', { class: 'switch' }, stun, h('div', null, h('label', { for: 'set-stun', class: 'label' }, 'Use public STUN servers'), h('p', { class: 'muted small' }, 'Helps devices on different networks find each other. It contacts Google and Cloudflare STUN servers, which see your IP address but never your files. On by default for easier pairing. Turn it off only if you need local-only privacy.'))),
       field('set-chunk', 'Chunk size', chunk, 'Smaller chunks use less memory; larger chunks can be faster on good connections. 64 KiB suits most cases.'),
       field('set-ret', 'Keep history for', ret, 'Only file names, sizes and times are stored.')),
     h('div', { class: 'row' }, h('button', { class: 'btn danger', onclick: () => { clearHistory(); toast('History deleted.'); } }, icon('trash'), 'Delete history now')));
@@ -374,13 +374,13 @@ export function helpScreen(): Screen {
   const q = (t: string, a: string) => h('details', { class: 'faq' }, h('summary', null, t), h('p', null, a));
   return { el: page('Help', 'Common problems and what to try.',
     h('div', null,
-      q('The devices will not connect', 'Put both devices on the same Wi-Fi or connect one to the other’s hotspot. If they are on different networks, turn on “Use public STUN servers” in Settings on both devices. Some networks (many mobile carriers, schools and offices) block direct connections, and without a relay server FlashDrop cannot get around that.'),
+      q('The devices will not connect', 'Put both devices on the same Wi-Fi or connect one to the other’s hotspot. Public STUN is enabled by default. If they still cannot connect, put both devices on the same Wi-Fi or hotspot. Some restrictive networks require a TURN relay, which this free static deployment does not provide. Some networks (many mobile carriers, schools and offices) block direct connections, and without a relay server FlashDrop cannot get around that.'),
       q('My QR code expired or will not scan', 'QR codes last 10 minutes. Start over to create a fresh QR code. Increase screen brightness, enlarge the QR, and hold the camera steady.'),
       q('The QR code will not scan', 'Enlarge the QR code, raise screen brightness, clean the camera lens, and hold the camera steady. Make sure the browser has camera permission.'),
       q('The camera does not start', 'Allow camera access for this site in your browser settings. QR-only pairing requires a working camera and a secure page (https).'),
       q('Large files fail on my phone', 'Safari and most mobile browsers cannot stream to disk, so the received file is held in memory. FlashDrop refuses transfers larger than that limit. Receive big files with Chrome or Edge on a computer.'),
       q('Can I resume after a dropped connection?', 'No. A partial transfer cannot resume. Pair again and resend the files.'),
-      q('Does it work offline?', 'After the first visit the app opens without internet. Sending between two devices on the same Wi-Fi works without internet access, as long as STUN is off.'),
+      q('Does it work offline?', 'After the first visit the app opens without internet. Sending between two devices on the same Wi-Fi works without internet access only when STUN is turned off on both devices.'),
       q('Folders', 'Choosing or dropping a folder depends on the browser and was only tested in Chromium (Chrome, Edge). When receiving, Chrome and Edge on computers recreate the folders; other browsers save files flat with the folder name in the file name.'))) };
 }
 
