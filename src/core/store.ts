@@ -54,7 +54,7 @@ export function loadSettings(): Settings {
       saveSettings(def);
       return def;
     }
-    return {
+    const settings: Settings = {
       deviceName: typeof o.deviceName === 'string' && o.deviceName.trim() ? o.deviceName.slice(0, 40) : def.deviceName,
       theme: o.theme === 'light' || o.theme === 'dark' ? o.theme : 'system',
       // First-run migration: enable STUN by default so phones and laptops on different networks can connect.
@@ -63,6 +63,8 @@ export function loadSettings(): Settings {
       chunkKiB: [16, 32, 64, 128, 256].includes(o.chunkKiB as number) ? (o.chunkKiB as number) : 64,
       historyDays: [0, 1, 7, 30, 365].includes(o.historyDays as number) ? (o.historyDays as number) : 30,
     };
+    if (current === null) saveSettings(settings);
+    return settings;
   } catch {
     return def;
   }
