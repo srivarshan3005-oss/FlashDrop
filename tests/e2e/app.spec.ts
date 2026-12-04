@@ -62,14 +62,15 @@ test('mobile layout: tab bar visible, no horizontal scroll', async ({ browser })
   await ctx.close();
 });
 
-test('invalid pairing code shows a helpful error and creates no connection', async ({ page }) => {
+test('pairing uses QR scanning and has no manual code-entry fields', async ({ page }) => {
   await page.goto('./#/receive');
-  await page.getByLabel('Code from the sender').fill('hello world');
-  await page.getByRole('button', { name: 'Continue' }).click();
-  await expect(page.getByRole('alert')).toContainText('not a FlashDrop connection code');
-  await page.getByLabel('Code from the sender').fill('FD1.AAAA');
-  await page.getByRole('button', { name: 'Continue' }).click();
-  await expect(page.getByRole('alert')).toContainText(/damaged|incomplete/);
+  await expect(page.getByRole('heading', { name: 'Scan the sender’s QR code' })).toBeVisible();
+  await expect(page.locator('textarea')).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Scan sender QR' })).toBeVisible();
+
+  await page.goto('./#/send');
+  await expect(page.locator('textarea')).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Scan receiver QR' })).toBeVisible();
 });
 
 test('send screen: add and remove files before sending', async ({ page }) => {
