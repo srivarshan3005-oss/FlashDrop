@@ -43,9 +43,19 @@ describe('history', () => {
 });
 
 describe('settings', () => {
-  it('defaults to privacy-preserving values (STUN off)', () => expect(loadSettings().useStun).toBe(false));
+  it('enables public STUN by default for cross-network connectivity', () => expect(loadSettings().useStun).toBe(true));
+  it('migrates existing v1 preferences and enables STUN on upgrade', () => {
+    mem.set('flashdrop.settings.v1', JSON.stringify({ deviceName: 'Old phone', theme: 'dark', useStun: false, chunkKiB: 128, historyDays: 7 }));
+    const s = loadSettings();
+    expect(s.deviceName).toBe('Old phone');
+    expect(s.theme).toBe('dark');
+    expect(s.useStun).toBe(true);
+    expect(s.chunkKiB).toBe(128);
+    expect(s.historyDays).toBe(7);
+    expect(mem.has('flashdrop.settings.v2')).toBe(true);
+  });
   it('rejects tampered values', () => {
-    mem.set('flashdrop.settings.v1', JSON.stringify({ deviceName: 5, theme: 'neon', useStun: 'yes', chunkKiB: 999999, historyDays: -5 }));
+    mem.set('flashdrop.settings.v2', JSON.stringify({ deviceName: 5, theme: 'neon', useStun: 'yes', chunkKiB: 999999, historyDays: -5 }));
     const s = loadSettings();
     expect(s.theme).toBe('system');
     expect(s.useStun).toBe(false);
