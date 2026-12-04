@@ -99,32 +99,28 @@ export function fileRow(name: string, size: number, type: string, right?: Node |
 
 /* ------------------------------------------------------------ code panel */
 export function codePanel() {
-  const canvas = h('canvas', { width: 320, height: 320, 'aria-label': 'QR code containing the connection code' });
+  const canvas = h('canvas', { width: 320, height: 320, 'aria-label': 'Scan this QR code to pair devices' });
   const qrBox = h('div', { class: 'qr' }, canvas);
-  const qrNote = h('p', { class: 'muted small', hidden: true }, 'This code is too long for a QR code. Use Copy instead.');
-  const area = h('textarea', { readonly: true, 'aria-label': 'Connection code', onfocus: (e: Event) => (e.target as HTMLTextAreaElement).select() });
+  const qrNote = h('p', { class: 'muted small', hidden: true }, 'This connection is too large for a QR code. Start a new connection and try again.');
   const expiry = h('p', { class: 'muted small' });
   const dlg = h('dialog', { 'aria-label': 'Large QR code' });
   const bigCanvas = h('canvas');
   dlg.append(h('div', { class: 'stack' }, h('div', { class: 'qr' }, bigCanvas), h('button', { class: 'btn', onclick: () => dlg.close() }, 'Close')));
-  const copyBtn = h('button', { class: 'btn', onclick: async () => toast((await copyText(area.value)) ? 'Code copied.' : 'Could not copy. Select the code and copy it manually.', 'info') }, icon('copy'), 'Copy code');
-  const bigBtn = h('button', { class: 'btn', onclick: async () => { await drawQr(bigCanvas, area.value, Math.min(560, window.innerWidth - 80)); dlg.showModal(); } }, icon('qr'), 'Enlarge QR');
-  const shareBtn = typeof navigator.share === 'function' ? h('button', { class: 'btn', onclick: () => navigator.share({ text: area.value }).catch(() => {}) }, 'Share…') : null;
-  const el = h('div', { class: 'codebox' }, qrBox, qrNote, area, h('div', { class: 'row' }, copyBtn, bigBtn, shareBtn), expiry, dlg);
+  const bigBtn = h('button', { class: 'btn', onclick: async () => { await drawQr(bigCanvas, drawn, Math.min(560, window.innerWidth - 80)); dlg.showModal(); } }, icon('qr'), 'Enlarge QR');
+  const el = h('div', { class: 'codebox' }, qrBox, qrNote, h('div', { class: 'row' }, bigBtn), expiry, dlg);
   let drawn = '';
   return {
     el,
     async set(code: string, createdAt: number) {
       if (code !== drawn) {
         drawn = code;
-        area.value = code;
         const ok = code ? await drawQr(canvas, code, 320) : false;
         qrBox.hidden = !ok;
         bigBtn.hidden = !ok;
         qrNote.hidden = ok || !code;
       }
       const left = createdAt + CODE_TTL_MS - Date.now();
-      expiry.textContent = left > 0 ? `This code works for another ${formatDuration(left / 1000)}.` : 'This code has expired. Start over to make a new one.';
+      expiry.textContent = left > 0 ? `This QR code works for another ${formatDuration(left / 1000)}.` : 'This QR code has expired. Start over to make a new one.';
     },
   };
 }
