@@ -72,7 +72,7 @@ test('pairing uses QR scanning and has no manual code-entry fields', async ({ pa
   await expect(page.locator('textarea')).toHaveCount(0);
   await page.locator('input[type=file]:not([webkitdirectory])').setInputFiles({ name: 'pair.txt', mimeType: 'text/plain', buffer: Buffer.from('pair') });
   await page.getByRole('button', { name: 'Create connection' }).click();
-  await expect(page.locator('.codebox canvas')).toBeVisible();
+  await expect(page.getByLabel('Scan this QR code to pair devices')).toBeVisible();
   await expect(page.getByRole('link', { name: 'Scan receiver QR' })).toBeVisible();
 });
 
