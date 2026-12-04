@@ -20,29 +20,48 @@ async function open(browser: Browser, path: string) {
   return { ctx, page };
 }
 
+async function installQrCamera(page: Page, qrDataUrl: string) {
+  await page.evaluate(async (dataUrl) => {
+    const devices = navigator.mediaDevices;
+    Object.defineProperty(devices, 'getUserMedia', {
+      configurable: true,
+      value: async () => {
+        const image = new Image();
+        image.src = dataUrl;
+        await image.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = image.naturalWidth;
+        canvas.height = image.naturalHeight;
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('Could not create fake camera canvas');
+        context.drawImage(image, 0, 0);
+        return canvas.captureStream(12);
+      },
+    });
+  }, qrDataUrl);
+}
+
+async function qrImage(page: Page) {
+  const canvas = page.locator('.codebox canvas').first();
+  await expect(canvas).toBeVisible({ timeout: 15_000 });
+  return canvas.evaluate((el: HTMLCanvasElement) => el.toDataURL('image/png'));
+}
+
 async function pair(sender: Page, receiver: Page, files: { name: string; mimeType: string; buffer: Buffer }[]) {
   await sender.goto('./#/send');
   await sender.locator('input[type=file]:not([webkitdirectory])').setInputFiles(files);
   await sender.getByRole('button', { name: 'Create connection' }).click();
-  await expect(sender.locator('.codebox canvas')).toBeVisible({ timeout: 15_000 });
-  const offerCode = await sender.evaluate(async () => {
-    const app = await import('/src/app/session.ts');
-    return app.state.session?.myCode ?? '';
-  });
-  expect(offerCode).toMatch(/^FD1\\./);
+  const offerQr = await qrImage(sender);
 
-  await receiver.goto('./#/receive');
-  const replyCode = await receiver.evaluate(async (offer: string) => {
-    const app = await import('/src/app/session.ts');
-    const session = await app.beginReceive(offer);
-    return session.myCode;
-  }, offerCode);
-  expect(replyCode).toMatch(/^FD1\\./);
+  // Simulate the receiver's camera seeing the actual sender QR, then let the real scanner parse it.
+  await installQrCamera(receiver, offerQr);
+  await receiver.goto('./#/scan/receive');
+  await expect(receiver.locator('.codebox canvas')).toBeVisible({ timeout: 30_000 });
+  const replyQr = await qrImage(receiver);
 
-  await sender.evaluate(async (reply: string) => {
-    const app = await import('/src/app/session.ts');
-    await app.submitReply(reply);
-  }, replyCode);
+  // Simulate the sender's camera seeing the actual receiver reply QR.
+  await installQrCamera(sender, replyQr);
+  await sender.goto('./#/scan/send');
   await expect(receiver.getByRole('heading', { name: 'Incoming files' })).toBeVisible({ timeout: 30_000 });
 }
 
