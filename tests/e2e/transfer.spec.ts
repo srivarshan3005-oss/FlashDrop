@@ -5,6 +5,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { expect, test, type Browser, type Page } from '@playwright/test';
+import jsQR from 'jsqr';
+import QRCode from 'qrcode';
 
 async function open(browser: Browser, path: string) {
   const ctx = await browser.newContext();
@@ -21,9 +23,10 @@ async function open(browser: Browser, path: string) {
 }
 
 async function installQrCamera(page: Page, qrDataUrl: string) {
-  // The scanner starts during the next navigation. Install the camera stub as
-  // an init script so it survives that navigation (page.evaluate would be lost).
-  await page.addInitScript(async (dataUrl) => {
+  // Scanner screens are reached through hash navigation (`#/scan/...`), which keeps the same document and the
+  // in-memory pairing session. addInitScript would therefore never run, and a reload would lose the session.
+  // Install the fake camera directly in the live document instead; it stays in place across hash navigation.
+  await page.evaluate((dataUrl) => {
     const devices = navigator.mediaDevices;
     // Exercise the same jsQR fallback used by browsers without BarcodeDetector.
     Object.defineProperty(window, 'BarcodeDetector', { configurable: true, value: undefined });
@@ -154,4 +157,33 @@ test('two browsers: closing the receiver fails the sender with a clear message',
   await b.ctx.close();
   await expect(a.page.getByRole('alert').filter({ hasText: /lost|closed/i }).or(a.page.getByText(/lost|closed/i)).first()).toBeVisible({ timeout: 45_000 });
   await a.ctx.close();
+});
+
+test('sender QR box stays hidden while the code is prepared, then encodes a decodable FlashDrop payload', async ({ browser }) => {
+  const { ctx, page } = await open(browser, './#/send');
+  await page.locator('input[type=file]:not([webkitdirectory])').setInputFiles([{ name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') }]);
+  await page.getByRole('button', { name: 'Create connection' }).click();
+  const canvas = page.getByLabel('Scan this QR code to pair devices');
+  // While ICE gathering is running there must be no blank QR box and no false "expired" message.
+  await expect(page.getByText('Preparing your QR code…')).toBeVisible();
+  await expect(canvas).toBeHidden();
+  await expect(page.getByText(/has expired/)).toHaveCount(0);
+  // Once ready, the drawn QR must be readable by the same jsQR decoder the scanner uses.
+  await expect(canvas).toBeVisible({ timeout: 20_000 });
+  const img = await canvas.evaluate((el: HTMLCanvasElement) => {
+    const d = el.getContext('2d')!.getImageData(0, 0, el.width, el.height);
+    return { w: d.width, h: d.height, data: Array.from(d.data) };
+  });
+  const decoded = jsQR(Uint8ClampedArray.from(img.data), img.w, img.h, { inversionAttempts: 'dontInvert' });
+  expect(decoded?.data.startsWith('FD1.')).toBe(true);
+  await ctx.close();
+});
+
+test('scanner rejects a QR code that is not a FlashDrop code and stays on the scan screen', async ({ browser }) => {
+  const { ctx, page } = await open(browser, './');
+  await installQrCamera(page, await QRCode.toDataURL('https://example.com/not-flashdrop', { width: 320, margin: 2 }));
+  await page.goto('./#/scan/receive');
+  await expect(page.getByRole('alert')).toContainText('not a FlashDrop code', { timeout: 20_000 });
+  await expect(page).toHaveURL(/#\/scan\/receive$/);
+  await ctx.close();
 });

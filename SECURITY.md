@@ -18,7 +18,7 @@
 ## Limits and non-claims
 - Not independently audited. Do not rely on it as the sole protection for highly sensitive data.
 - A malicious sender can still offer large or numerous files within the limits; you can decline.
-- Pairing codes reveal your device name and network candidate addresses (private LAN addresses, or public address if STUN is enabled) to whoever receives the code.
+- Pairing QR codes reveal your device name and network candidate addresses (private LAN addresses, or public address if STUN is enabled) to whoever scans the QR code.
 - Memory-mode receivers hold files in RAM until saved.
 
 Report vulnerabilities privately via GitHub Security Advisories on the repository.

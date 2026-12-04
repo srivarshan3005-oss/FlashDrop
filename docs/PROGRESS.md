@@ -5,12 +5,15 @@ Always `git fetch`, read `git log`, and read this file before continuing. Update
 ## Done and verified (see TESTING.md for what each test layer means)
 - Core engine, signaling codes, sinks, stores: unit tests + mocked integration + real WebRTC in Node (werift).
 - Full UI (home, send, receive, pair, scan, transfer, history + details, settings, privacy, help, about), themes, mobile layout.
-- Real two-browser (Chromium) transfers through the UI: byte-identical multi-file, decline, pause→cancel, peer-close failure.
+- Real two-browser (Chromium) transfers through the UI, paired only by scanning QR codes (simulated camera): byte-identical multi-file, decline, pause→cancel, peer-close failure.
+- QR-only pairing: no text-code entry, paste, or copy path remains in the UI or app code. The six-digit verification code is only compared by eye.
+- Fixed e2e failures: the QR box was visible but blank while ICE gathering ran (up to 6 s), so tests read an empty canvas; the box is now hidden until the QR is drawn. The fake camera is installed with `page.evaluate` (hash navigation never ran the earlier init script).
+- Open decision: public STUN is on by default and the v3 settings migration turns it on for existing installs even if they had saved it off. Consider preserving a saved "off".
 - axe (WCAG 2.1 AA) on 9 screens in light and dark: zero violations.
 - PWA shell offline verified in Chromium.
 
 ## Written but NOT verified in the authoring environment
-- GitHub Actions workflows have never run (no GitHub access). First run may need fixes. Enable Pages source "GitHub Actions".
+- GitHub Actions: the CI run on commit 866297a failed only at the Playwright step (typecheck, lint, audit, unit tests and build passed), so the deploy job was skipped. The cause was in the e2e harness and the QR box (see below); re-check the first CI run after the fix is pushed. Enable Pages source "GitHub Actions".
 - Lighthouse CI thresholds (`lighthouserc.json`) never run.
 - PowerShell scripts never run on Windows.
 - CodeQL / Dependabot configured, never run.

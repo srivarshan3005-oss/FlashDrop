@@ -31,7 +31,7 @@ describe('signaling codes', () => {
   });
   it('rejects the wrong kind with a helpful message', async () => {
     const code = await encodeSignal({ k: 'answer', sdp: sdp(FP_A), c: 1, n: 'x' });
-    await expect(decodeSignal(code, 'offer', 1)).rejects.toThrow(/reply code/);
+    await expect(decodeSignal(code, 'offer', 1)).rejects.toThrow(/reply QR code/);
   });
   it('rejects junk, truncated and tampered input without crashing', async () => {
     await expect(decodeSignal('hello', undefined, 0)).rejects.toThrow(/not a FlashDrop/);

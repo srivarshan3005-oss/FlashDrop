@@ -100,18 +100,27 @@ export function fileRow(name: string, size: number, type: string, right?: Node |
 /* ------------------------------------------------------------ code panel */
 export function codePanel() {
   const canvas = h('canvas', { width: 320, height: 320, 'aria-label': 'Scan this QR code to pair devices' });
-  const qrBox = h('div', { class: 'qr' }, canvas);
+  const qrBox = h('div', { class: 'qr', hidden: true }, canvas);
   const qrNote = h('p', { class: 'muted small', hidden: true }, 'This connection is too large for a QR code. Start a new connection and try again.');
   const expiry = h('p', { class: 'muted small' });
   const dlg = h('dialog', { 'aria-label': 'Large QR code' });
   const bigCanvas = h('canvas');
   dlg.append(h('div', { class: 'stack' }, h('div', { class: 'qr' }, bigCanvas), h('button', { class: 'btn', onclick: () => dlg.close() }, 'Close')));
-  const bigBtn = h('button', { class: 'btn', onclick: async () => { await drawQr(bigCanvas, drawn, Math.min(560, window.innerWidth - 80)); dlg.showModal(); } }, icon('qr'), 'Enlarge QR');
+  const bigBtn = h('button', { class: 'btn', hidden: true, onclick: async () => { await drawQr(bigCanvas, drawn, Math.min(560, window.innerWidth - 80)); dlg.showModal(); } }, icon('qr'), 'Enlarge QR');
   const el = h('div', { class: 'codebox' }, qrBox, qrNote, h('div', { class: 'row' }, bigBtn), expiry, dlg);
   let drawn = '';
   return {
     el,
     async set(code: string, createdAt: number) {
+      if (!code) {
+        // The code is still being prepared (ICE gathering). Show no blank QR box and no false "expired" message.
+        drawn = '';
+        qrBox.hidden = true;
+        bigBtn.hidden = true;
+        qrNote.hidden = true;
+        expiry.textContent = 'Preparing your QR code…';
+        return;
+      }
       if (code !== drawn) {
         drawn = code;
         const ok = code ? await drawQr(canvas, code, 320) : false;

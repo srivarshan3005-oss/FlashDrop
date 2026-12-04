@@ -90,22 +90,3 @@ export function toastAction(message: string, label: string, onClick: () => void)
   const t = h('div', { class: 'toast info' }, message, h('button', { class: 'btn small', onclick: () => { onClick(); t.remove(); } }, label));
   toastHost!.append(t);
 }
-
-export async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const ta = h('textarea', { value: text, readonly: true, class: 'sr-only' });
-    document.body.append(ta);
-    ta.select();
-    let ok: boolean;
-    try {
-      ok = document.execCommand('copy');
-    } catch {
-      ok = false;
-    }
-    ta.remove();
-    return ok;
-  }
-}

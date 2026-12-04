@@ -26,7 +26,7 @@ async function connect() {
 }
 
 describe('real WebRTC over loopback (werift)', () => {
-  it('pairs via copy-paste codes, shows matching verification codes, and transfers files with verified integrity', async () => {
+  it('pairs via QR offer/answer payloads, shows matching verification codes, and transfers files with verified integrity', async () => {
     const { sender, receiver, a, b } = await connect();
     expect(sender.verification).toMatch(/^\d{3} \d{3}$/);
     expect(sender.verification).toBe(receiver.verification);
@@ -79,7 +79,7 @@ describe('real WebRTC over loopback (werift)', () => {
     await expect(p.acceptOffer('not a code')).rejects.toThrow(/not a FlashDrop/);
     const s = mk('y');
     const offer = await s.createOffer();
-    await expect(s.applyAnswer(offer)).rejects.toThrow(/sender code/);
+    await expect(s.applyAnswer(offer)).rejects.toThrow(/sender QR code/);
     s.close();
     p.close();
   }, 20_000);

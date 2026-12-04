@@ -2,7 +2,8 @@ import { stripControl } from './sanitize';
 
 /**
  * Serverless signaling: a WebRTC session description is packed into a short
- * text code ("FD1.<base64url of deflated JSON>") that people copy, paste, or scan as a QR code.
+ * text payload ("FD1.<base64url of deflated JSON>") that is shown as a QR code and read by scanning it with the camera.
+ * FlashDrop has no typed, pasted or copied code entry: QR scanning is the only pairing method.
  */
 
 export const CODE_PREFIX = 'FD1.';
@@ -110,15 +111,15 @@ export async function decodeSignal(
   now: number = Date.now(),
 ): Promise<SignalPayload> {
   const text = code.replace(/\s+/g, '');
-  if (text.length > MAX_CODE_LENGTH) throw new SignalError('That code is too long to be a FlashDrop code.');
-  if (!text.startsWith(CODE_PREFIX)) throw new SignalError('That is not a FlashDrop connection code.');
+  if (text.length > MAX_CODE_LENGTH) throw new SignalError('That QR code is too long to be a FlashDrop code.');
+  if (!text.startsWith(CODE_PREFIX)) throw new SignalError('That is not a FlashDrop QR code.');
   let obj: unknown;
   try {
     const raw = await pipe(b64urlDecode(text.slice(CODE_PREFIX.length)), new DecompressionStream('deflate-raw'));
     obj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
   } catch (e) {
     if (e instanceof SignalError) throw e;
-    throw new SignalError('The code is damaged or incomplete. Copy it again in full.');
+    throw new SignalError('The QR code is damaged or incomplete. Scan it again.');
   }
   const o = obj as Partial<SignalPayload> | null;
   if (!o || o.v !== 1 || (o.k !== 'offer' && o.k !== 'answer') || typeof o.sdp !== 'string' || typeof o.c !== 'number' || typeof o.n !== 'string') {
@@ -128,7 +129,7 @@ export async function decodeSignal(
     throw new SignalError('The code does not describe a data connection.');
   }
   if (expect && o.k !== expect) {
-    throw new SignalError(expect === 'offer' ? 'That is a reply code. The receiver needs the sender’s code instead.' : 'That is a sender code. Paste the receiver’s reply code here.');
+    throw new SignalError(expect === 'offer' ? 'That is a reply QR code. The receiver needs to scan the sender’s QR code instead.' : 'That is a sender QR code. The sender needs to scan the receiver’s reply QR code instead.');
   }
   const age = now - o.c;
   if (age > CODE_TTL_MS) throw new SignalError('This code has expired. Create a new connection.');
