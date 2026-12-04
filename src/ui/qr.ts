@@ -31,14 +31,14 @@ export async function startScanner(video: HTMLVideoElement, onCode: (text: strin
     video.srcObject = null;
   };
   if (!navigator.mediaDevices?.getUserMedia) {
-    onError('This browser cannot open the camera. Paste the code instead.');
+    onError('This browser cannot open the camera. Enable camera access or use a device with a working camera.');
     return { stop };
   }
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
   } catch (e) {
     const name = e instanceof DOMException ? e.name : '';
-    onError(name === 'NotAllowedError' ? 'Camera permission was denied. Allow camera access in your browser settings, or paste the code instead.' : name === 'NotFoundError' ? 'No camera was found on this device. Paste the code instead.' : 'The camera could not be started. Paste the code instead.');
+    onError(name === 'NotAllowedError' ? 'Camera permission was denied. Allow camera access for FlashDrop in your browser settings, then try scanning again.' : name === 'NotFoundError' ? 'No camera was found on this device. Open FlashDrop on a device with a camera to scan the QR code.' : 'The camera could not be started. Check browser permissions and try again.');
     return { stop };
   }
   video.srcObject = stream;
