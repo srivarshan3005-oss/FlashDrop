@@ -42,7 +42,7 @@ async function installQrCamera(page: Page, qrDataUrl: string) {
 }
 
 async function qrImage(page: Page) {
-  const canvas = page.locator('.codebox canvas').first();
+  const canvas = page.getByLabel('Scan this QR code to pair devices');
   await expect(canvas).toBeVisible({ timeout: 15_000 });
   return canvas.evaluate((el: HTMLCanvasElement) => el.toDataURL('image/png'));
 }
@@ -56,7 +56,6 @@ async function pair(sender: Page, receiver: Page, files: { name: string; mimeTyp
   // Simulate the receiver's camera seeing the actual sender QR, then let the real scanner parse it.
   await installQrCamera(receiver, offerQr);
   await receiver.goto('./#/scan/receive');
-  await expect(receiver.locator('.codebox canvas')).toBeVisible({ timeout: 30_000 });
   const replyQr = await qrImage(receiver);
 
   // Simulate the sender's camera seeing the actual receiver reply QR.
@@ -65,7 +64,7 @@ async function pair(sender: Page, receiver: Page, files: { name: string; mimeTyp
   await expect(receiver.getByRole('heading', { name: 'Incoming files' })).toBeVisible({ timeout: 30_000 });
 }
 
-test('two browsers: pair via codes, receiver approves, files arrive byte-identical', async ({ browser }) => {
+test('two browsers: pair by scanning QR codes, receiver approves, files arrive byte-identical', async ({ browser }) => {
   const a = await open(browser, './');
   const b = await open(browser, './');
   const big = randomBytes(6 * 1024 * 1024 + 17);
