@@ -16,6 +16,12 @@ export interface PeerOptions {
 
 export const STUN_SERVERS: RTCIceServer[] = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
 const CHANNEL_LABEL = 'flashdrop';
+/**
+ * Upper bound on how long we wait for ICE gathering before using the candidates found so far. With public STUN
+ * enabled the QR payload does not exist until gathering finishes (or this ceiling passes), so anything that waits
+ * for the QR code, including tests, must allow at least this long.
+ */
+export const ICE_GATHER_TIMEOUT_MS = 6000;
 
 export class Peer {
   state: PeerState = 'new';
@@ -105,7 +111,7 @@ export class Peer {
         }
       };
       this.pc.addEventListener('icegatheringstatechange', done);
-      setTimeout(resolve, 6000); // use whatever candidates exist after 6 s
+      setTimeout(resolve, ICE_GATHER_TIMEOUT_MS); // use whatever candidates exist by then
     });
     const sdp = this.pc.localDescription?.sdp;
     if (!sdp) throw new Error('Could not create a connection description.');

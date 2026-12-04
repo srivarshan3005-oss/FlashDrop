@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import { qrCanvas, readVisibleQrPayload, simulateSlowIceGathering } from './qr';
 
 const ROUTES = ['', 'send', 'receive', 'pair', 'scan/receive', 'transfer', 'history', 'settings', 'privacy', 'help', 'about'];
 
@@ -72,8 +73,24 @@ test('pairing uses QR scanning and has no manual code-entry fields', async ({ pa
   await expect(page.locator('textarea')).toHaveCount(0);
   await page.locator('input[type=file]:not([webkitdirectory])').setInputFiles({ name: 'pair.txt', mimeType: 'text/plain', buffer: Buffer.from('pair') });
   await page.getByRole('button', { name: 'Create connection' }).click();
-  await expect(page.getByLabel('Scan this QR code to pair devices')).toBeVisible();
+  // The QR only exists after ICE gathering (up to ICE_GATHER_TIMEOUT_MS with default STUN): wait for it, then decode it.
+  expect(await readVisibleQrPayload(page)).toMatch(/^FD1\./);
   await expect(page.getByRole('link', { name: 'Scan receiver QR' })).toBeVisible();
+});
+
+test('sender QR stays hidden while slow ICE gathering runs, then is visible and decodable (default STUN settings)', async ({ page }) => {
+  // Public STUN is on by default and can answer slowly; hold gathering just inside the app's ceiling.
+  await simulateSlowIceGathering(page, 5_500);
+  await page.goto('./#/send');
+  await page.locator('input[type=file]:not([webkitdirectory])').setInputFiles({ name: 'slow.txt', mimeType: 'text/plain', buffer: Buffer.from('slow') });
+  await page.getByRole('button', { name: 'Create connection' }).click();
+  // While gathering is held open there must be no blank QR box and no false "expired" message.
+  await expect(page.getByText('Preparing your QR code…')).toBeVisible();
+  await expect(qrCanvas(page)).toBeHidden();
+  await expect(page.getByText(/has expired/)).toHaveCount(0);
+  // Once gathering finishes the QR is drawn, visible and decodable. Waits on the real condition, not a sleep.
+  expect(await readVisibleQrPayload(page)).toMatch(/^FD1\./);
+  await expect(page.getByText('Preparing your QR code…')).toBeHidden();
 });
 
 test('send screen: add and remove files before sending', async ({ page }) => {
