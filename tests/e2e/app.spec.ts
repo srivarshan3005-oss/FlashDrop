@@ -40,9 +40,9 @@ test('theme switching persists across reloads', async ({ page }) => {
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
 });
 
-test('settings persist and STUN is off by default', async ({ page }) => {
+test('settings persist and STUN is on by default', async ({ page }) => {
   await page.goto('./#/settings');
-  await expect(page.locator('#set-stun')).not.toBeChecked();
+  await expect(page.locator('#set-stun')).toBeChecked();
   await page.locator('#set-name').fill('Test Laptop');
   await page.locator('#set-name').blur();
   await page.reload();
@@ -70,6 +70,9 @@ test('pairing uses QR scanning and has no manual code-entry fields', async ({ pa
 
   await page.goto('./#/send');
   await expect(page.locator('textarea')).toHaveCount(0);
+  await page.locator('input[type=file]:not([webkitdirectory])').setInputFiles({ name: 'pair.txt', mimeType: 'text/plain', buffer: Buffer.from('pair') });
+  await page.getByRole('button', { name: 'Create connection' }).click();
+  await expect(page.locator('.codebox canvas')).toBeVisible();
   await expect(page.getByRole('link', { name: 'Scan receiver QR' })).toBeVisible();
 });
 
