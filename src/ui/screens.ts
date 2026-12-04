@@ -32,12 +32,12 @@ export function homeScreen(deferredInstall: () => (() => Promise<void>) | null):
       h('p', { class: 'lede' }, 'Nothing is uploaded and there is no account. Your files travel from one device to the other.')),
     resume,
     h('div', { class: 'choices' },
-      h('a', { class: 'choice send', href: '#/send' }, icon('send', 28), h('strong', null, 'Send'), h('span', null, 'Pick files or a folder, then show a code to the other device.')),
-      h('a', { class: 'choice', href: '#/receive' }, icon('receive', 28), h('strong', null, 'Receive'), h('span', null, 'Enter or scan the sender’s code, then approve what arrives.'))),
+      h('a', { class: 'choice send', href: '#/send' }, icon('send', 28), h('strong', null, 'Send'), h('span', null, 'Pick files or a folder, then show a QR code to the other device.')),
+      h('a', { class: 'choice', href: '#/receive' }, icon('receive', 28), h('strong', null, 'Receive'), h('span', null, 'Scan the sender’s QR code, then approve what arrives.'))),
     h('div', { class: 'facts' },
       h('div', { class: 'fact' }, h('h3', null, 'Direct, not uploaded'), h('p', null, 'Files go device to device over an encrypted WebRTC connection. FlashDrop has no server that can see them.')),
       h('div', { class: 'fact' }, h('h3', null, 'You approve everything'), h('p', null, 'Nothing is saved until you accept, and every file is checked against a SHA-256 fingerprint.')),
-      h('div', { class: 'fact' }, h('h3', null, 'Works on the same Wi-Fi'), h('p', null, 'Pairing is a code you copy or scan, so it needs no internet once the app has loaded. Across networks, see Help.'))),
+      h('div', { class: 'fact' }, h('h3', null, 'Works on the same Wi-Fi'), h('p', null, 'Pairing uses QR codes you scan between devices, so it needs no internet once the app has loaded. Across networks, see Help.'))),
     h('div', { class: 'row' }, install, offline));
   const update = () => {
     const s = state.session;
@@ -218,7 +218,7 @@ export function receiveScreen(): Screen {
     }
     tv.update(s);
   }
-  const el = page('Receive files', 'Pair with the sender, check the verification code, and approve what arrives.', step1, step2, waiting, request, xfer);
+  const el = page('Receive files', 'Scan the sender’s QR code, check the verification code, and approve what arrives.', step1, step2, waiting, request, xfer);
   update();
   return { el, update, destroy: () => { clearInterval(timer); tv.destroy(); } };
 }
