@@ -1,4 +1,4 @@
-import { h, icon, copyText, toast, clear } from './dom';
+import { h, icon, toast, clear } from './dom';
 import { drawQr } from './qr';
 import { formatBytes, formatDuration, formatSpeed } from '../core/format';
 import { isPotentiallyExecutable } from '../core/sanitize';
