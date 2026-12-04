@@ -56,11 +56,16 @@ async function pair(sender: Page, receiver: Page, files: { name: string; mimeTyp
   // Simulate the receiver's camera seeing the actual sender QR, then let the real scanner parse it.
   await installQrCamera(receiver, offerQr);
   await receiver.goto('./#/scan/receive');
+  // Wait until the camera reads the sender QR and the app navigates to Receive.
+  await expect(receiver).toHaveURL(/#\/receive$/, { timeout: 20_000 });
+  await expect(receiver.locator('.codebox canvas[aria-label="Scan this QR code to pair devices"]')).toBeVisible({ timeout: 20_000 });
   const replyQr = await qrImage(receiver);
 
   // Simulate the sender's camera seeing the actual receiver reply QR.
   await installQrCamera(sender, replyQr);
   await sender.goto('./#/scan/send');
+  // Wait until the camera reads the reply QR and the app navigates back to Send.
+  await expect(sender).toHaveURL(/#\/send$/, { timeout: 20_000 });
   await expect(receiver.getByRole('heading', { name: 'Incoming files' })).toBeVisible({ timeout: 30_000 });
 }
 
