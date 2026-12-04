@@ -225,6 +225,20 @@ describe('hostile peer behaviour (mocked channel)', () => {
     await until(() => receiver.snapshot().state === 'failed');
   });
 
+  it('an idle receiver ignores a stray cancel and does not report failure when the peer closes', async () => {
+    const [a, b] = pair();
+    const receiver = new Receiver(b);
+    let finals = 0;
+    receiver.onFinal = () => finals++;
+    a.send(JSON.stringify({ t: 'cancel' }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(receiver.snapshot().state).toBe('awaiting-approval');
+    a.close();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(finals).toBe(0);
+    expect(receiver.snapshot().state).toBe('awaiting-approval');
+  });
+
   it('survives garbage control frames', async () => {
     const [a, b] = pair();
     const receiver = new Receiver(b);

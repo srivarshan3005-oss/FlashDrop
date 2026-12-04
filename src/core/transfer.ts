@@ -337,6 +337,8 @@ export class Receiver extends Base {
     this.finalize('failed', reason);
   }
   private onClosed() {
+    // Before any offer there is nothing to fail; keep whatever result is already on screen.
+    if (!this.offer) return;
     if (!this.isFinal()) {
       void this.discardCurrent();
       this.finalize('failed', 'The connection closed before the transfer finished.');
@@ -412,6 +414,7 @@ export class Receiver extends Base {
         this.onOffer?.(this.offer);
         return;
       case 'cancel':
+        if (!this.offer || this.isFinal()) return; // stray cancel while idle
         await this.discardCurrent();
         this.finalize('cancelled', m.reason ?? 'The sender cancelled the transfer.');
         return;

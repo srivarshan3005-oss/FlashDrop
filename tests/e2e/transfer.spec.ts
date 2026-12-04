@@ -1,0 +1,115 @@
+/**
+ * REAL browser-to-browser tests: two separate Chromium browser contexts, real RTCPeerConnection over loopback,
+ * pairing through the actual UI by copying codes between the two pages.
+ */
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { expect, test, type Browser, type Page } from '@playwright/test';
+
+async function open(browser: Browser, path: string) {
+  const ctx = await browser.newContext();
+  // Force the in-memory save fallback: native save dialogs cannot be driven in automation.
+  await ctx.addInitScript(() => { delete (window as unknown as Record<string, unknown>).showSaveFilePicker; delete (window as unknown as Record<string, unknown>).showDirectoryPicker; });
+  const page = await ctx.newPage();
+  await page.goto(path);
+  return { ctx, page };
+}
+
+async function pair(sender: Page, receiver: Page, files: { name: string; mimeType: string; buffer: Buffer }[]) {
+  await sender.goto('./#/send');
+  await sender.locator('input[type=file]:not([webkitdirectory])').setInputFiles(files);
+  await sender.getByRole('button', { name: 'Create connection' }).click();
+  const offer = sender.getByRole('textbox', { name: 'Connection code', exact: true });
+  await expect(offer).toHaveValue(/^FD1\./, { timeout: 15_000 });
+  const offerCode = await offer.inputValue();
+
+  await receiver.goto('./#/receive');
+  await receiver.getByLabel('Code from the sender').fill(offerCode);
+  await receiver.getByRole('button', { name: 'Continue' }).click();
+  const reply = receiver.getByRole('textbox', { name: 'Connection code', exact: true });
+  await expect(reply).toHaveValue(/^FD1\./, { timeout: 15_000 });
+  const replyCode = await reply.inputValue();
+
+  await sender.getByLabel('Reply code from the receiver').fill(replyCode);
+  await sender.getByRole('button', { name: 'Connect', exact: true }).click();
+  await expect(receiver.getByRole('heading', { name: 'Incoming files' })).toBeVisible({ timeout: 30_000 });
+}
+
+test('two browsers: pair via codes, receiver approves, files arrive byte-identical', async ({ browser }) => {
+  const a = await open(browser, './');
+  const b = await open(browser, './');
+  const big = randomBytes(6 * 1024 * 1024 + 17);
+  const small = Buffer.from('hello flashdrop');
+  await pair(a.page, b.page, [
+    { name: 'big.bin', mimeType: 'application/octet-stream', buffer: big },
+    { name: 'note.txt', mimeType: 'text/plain', buffer: small },
+  ]);
+
+  // verification codes match on both screens
+  const vSend = await a.page.locator('#verify-send').textContent();
+  const vRecv = await b.page.locator('.verify').first().textContent();
+  expect(vSend).toMatch(/^\d{3} \d{3}$/);
+  expect(vRecv).toBe(vSend);
+
+  // nothing is saved before approval
+  await expect(b.page.locator('a[download]')).toHaveCount(0);
+  await expect(b.page.getByText('big.bin').first()).toBeVisible();
+  await b.page.getByRole('button', { name: /^Accept/ }).click();
+
+  await expect(b.page.getByText('Received and verified')).toBeVisible({ timeout: 60_000 });
+  await expect(a.page.getByText(/Delivered to .* and verified/)).toBeVisible({ timeout: 30_000 });
+
+  const names = await b.page.locator('a[download]').evaluateAll((els) => els.map((e) => e.getAttribute('download')));
+  expect(names).toEqual(['big.bin', 'note.txt']);
+  const hashes: string[] = [];
+  for (const name of names) {
+    const [dl] = await Promise.all([b.page.waitForEvent('download'), b.page.locator(`a[download="${name}"]`).click()]);
+    hashes.push(createHash('sha256').update(readFileSync(await dl.path())).digest('hex'));
+  }
+  expect(hashes).toEqual([createHash('sha256').update(big).digest('hex'), createHash('sha256').update(small).digest('hex')]);
+
+  // history recorded metadata on both sides
+  await a.page.goto('./#/history');
+  await expect(a.page.getByText('big.bin').or(a.page.getByText('2 items')).first()).toBeVisible();
+  await a.ctx.close();
+  await b.ctx.close();
+});
+
+test('two browsers: receiver declines and nothing is saved', async ({ browser }) => {
+  const a = await open(browser, './');
+  const b = await open(browser, './');
+  await pair(a.page, b.page, [{ name: 'secret.txt', mimeType: 'text/plain', buffer: Buffer.from('x') }]);
+  await b.page.getByRole('button', { name: 'Decline' }).click();
+  await expect(a.page.getByText(/Declined/)).toBeVisible({ timeout: 15_000 });
+  await expect(b.page.locator('a[download]')).toHaveCount(0);
+  await a.ctx.close();
+  await b.ctx.close();
+});
+
+test('two browsers: receiver pauses, then sender cancels mid-transfer; nothing is saved', async ({ browser }) => {
+  const a = await open(browser, './');
+  const b = await open(browser, './');
+  await pair(a.page, b.page, [{ name: 'large.bin', mimeType: 'application/octet-stream', buffer: randomBytes(40 * 1024 * 1024) }]);
+  await b.page.getByRole('button', { name: /^Accept/ }).click();
+  await b.page.getByRole('button', { name: 'Pause' }).click(); // pausing makes the cancel deterministic
+  await a.page.bringToFront();
+  await expect(a.page.getByText(/Paused by/)).toBeVisible({ timeout: 30_000 });
+  await a.page.getByRole('button', { name: 'Cancel transfer' }).click();
+  await expect(a.page.getByText('Cancelled').first()).toBeVisible({ timeout: 15_000 });
+  await b.page.bringToFront();
+  await expect(b.page.getByText('Cancelled').first()).toBeVisible({ timeout: 15_000 });
+  await expect(b.page.locator('a[download]')).toHaveCount(0);
+  await a.ctx.close();
+  await b.ctx.close();
+});
+
+test('two browsers: closing the receiver fails the sender with a clear message', async ({ browser }) => {
+  const a = await open(browser, './');
+  const b = await open(browser, './');
+  await pair(a.page, b.page, [{ name: 'large.bin', mimeType: 'application/octet-stream', buffer: randomBytes(40 * 1024 * 1024) }]);
+  await b.page.getByRole('button', { name: /^Accept/ }).click();
+  await expect(a.page.getByText(/Sending to/)).toBeVisible({ timeout: 30_000 });
+  await b.ctx.close();
+  await expect(a.page.getByRole('alert').filter({ hasText: /lost|closed/i }).or(a.page.getByText(/lost|closed/i)).first()).toBeVisible({ timeout: 45_000 });
+  await a.ctx.close();
+});
