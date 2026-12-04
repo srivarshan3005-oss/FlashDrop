@@ -18,7 +18,7 @@ FlashDrop is a Progressive Web App (not a native app). Two devices connect with 
 ## What it cannot do (by design or by platform)
 
 - **No automatic discovery or six-digit pairing codes.** GitHub Pages is static hosting: it cannot run a signaling server or TURN relay, so pairing is manual QR scanning.
-- **Not every network pair can connect.** Without a TURN relay, strict NATs/firewalls (common on mobile data and corporate Wi-Fi) will block direct connections. Same Wi-Fi or a hotspot is the reliable path. Public STUN is available but off by default.
+- **Not every network pair can connect.** Without a TURN relay, strict NATs/firewalls (common on mobile data and corporate Wi-Fi) will block direct connections. Same Wi-Fi or a hotspot is the reliable path. Public STUN is enabled by default to improve cross-network connectivity; users can disable it in Settings. A TURN relay is not included, so restrictive networks may still fail.
 - **No resume after a dropped connection.** Retry means pairing again.
 - **Large files:** Chrome/Edge on computers stream to disk. Other browsers hold the file in memory (capped, see About page).
 - FlashDrop is not independently audited. See [SECURITY.md](SECURITY.md).
