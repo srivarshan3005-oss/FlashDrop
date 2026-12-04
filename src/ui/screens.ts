@@ -365,7 +365,7 @@ export function privacyScreen(): Screen {
     h('div', { class: 'panel stack' },
       h('h2', null, 'Your files'), p('Files go directly from one device to the other. They are never uploaded to FlashDrop or any cloud storage, and no server holds a copy.'),
       h('h2', null, 'What is stored on your device'), p('A device name, your settings, and optionally a history of file names, sizes and times. File contents are never stored by FlashDrop. You can delete history at any time.'),
-      h('h2', null, 'Network contact'), p('The app loads from GitHub Pages. After that, pairing uses codes you pass yourself. If you enable public STUN in Settings, your browser contacts Google and Cloudflare STUN servers to learn its public address. They do not receive your files.'),
+      h('h2', null, 'Network contact'), p('The app loads from GitHub Pages. After that, pairing uses QR codes scanned between devices. If you enable public STUN in Settings, your browser contacts Google and Cloudflare STUN servers to learn its public address. They do not receive your files.'),
       h('h2', null, 'No tracking'), p('No accounts, advertising, analytics or telemetry. Nothing is sent to AI services.'),
       h('h2', null, 'Security model'), p('The connection is encrypted by WebRTC (DTLS). The pairing codes contain each device’s encryption fingerprint, and the verification code lets you confirm both sides saw the same ones. A hash check detects corruption in transit. FlashDrop has not been independently audited, and it does not add its own encryption layer on top of WebRTC.'))) };
 }
