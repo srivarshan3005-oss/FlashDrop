@@ -23,7 +23,8 @@ export interface HistoryEntry {
   durationMs?: number;
 }
 
-const SETTINGS_KEY = 'flashdrop.settings.v1';
+const SETTINGS_KEY = 'flashdrop.settings.v2';
+const LEGACY_SETTINGS_KEY = 'flashdrop.settings.v1';
 const HISTORY_KEY = 'flashdrop.history.v1';
 const MAX_ENTRIES = 200;
 
@@ -42,11 +43,13 @@ export function defaultDeviceName(): string {
 }
 
 export function loadSettings(): Settings {
-  const def: Settings = { deviceName: defaultDeviceName(), theme: 'system', useStun: false, chunkKiB: 64, historyDays: 30 };
+  const def: Settings = { deviceName: defaultDeviceName(), theme: 'system', useStun: true, chunkKiB: 64, historyDays: 30 };
   const s = storage();
   if (!s) return def;
   try {
-    const o = JSON.parse(s.getItem(SETTINGS_KEY) ?? 'null') as Partial<Settings> | null;
+    const current = s.getItem(SETTINGS_KEY);
+    const legacy = current === null ? s.getItem(LEGACY_SETTINGS_KEY) : null;
+    const o = JSON.parse(current ?? legacy ?? 'null') as Partial<Settings> | null;
     if (!o) {
       saveSettings(def);
       return def;
@@ -54,7 +57,9 @@ export function loadSettings(): Settings {
     return {
       deviceName: typeof o.deviceName === 'string' && o.deviceName.trim() ? o.deviceName.slice(0, 40) : def.deviceName,
       theme: o.theme === 'light' || o.theme === 'dark' ? o.theme : 'system',
-      useStun: o.useStun === true,
+      // First-run migration: enable STUN by default so phones and laptops on different networks can connect.
+      // A user can still turn it off; that preference is saved in the v2 key.
+      useStun: current === null ? true : o.useStun === true,
       chunkKiB: [16, 32, 64, 128, 256].includes(o.chunkKiB as number) ? (o.chunkKiB as number) : 64,
       historyDays: [0, 1, 7, 30, 365].includes(o.historyDays as number) ? (o.historyDays as number) : 30,
     };
