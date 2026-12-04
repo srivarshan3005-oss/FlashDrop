@@ -61,10 +61,40 @@ async function pipe(data: Uint8Array, stream: CompressionStream | DecompressionS
 
 /** Remove SDP parts FlashDrop never uses (keeps codes short enough for a QR code). */
 export function slimSdp(sdp: string): string {
-  return sdp
-    .split(/\r?\n/)
-    .filter((l) => l !== '' && !/^a=(extmap|rtcp-fb|fmtp|rtpmap|ssrc|msid)/.test(l))
-    .join('\r\n') + '\r\n';
+  // Keep only the best candidate of each useful ICE type per media section.
+  // This keeps QR payloads small while preserving LAN (host) and cross-network
+  // direct connectivity (server-reflexive/STUN). TURN relay candidates are kept
+  // when a caller supplies them; peer-reflexive candidates are discovered later.
+  const lines = sdp.split(/\r?\n/).filter((l) => l !== '' && !/^a=(extmap|rtcp-fb|fmtp|rtpmap|ssrc|msid)/.test(l));
+  const best = new Map<string, { priority: number; line: string }>();
+  const kept: string[] = [];
+  let media = 0;
+  for (const line of lines) {
+    if (line.startsWith('m=')) {
+      media++;
+      best.clear();
+      kept.push(line);
+      continue;
+    }
+    if (!line.startsWith('a=candidate:')) {
+      kept.push(line);
+      continue;
+    }
+    const type = /\btyp\s+(host|srflx|relay|prflx)\b/.exec(line)?.[1];
+    if (!type || type === 'prflx') continue;
+    const priority = Number(/^a=candidate:\S+\s+\d+\s+\S+\s+(\d+)/.exec(line)?.[1] ?? 0);
+    const key = `${media}:${type}`;
+    const previous = best.get(key);
+    if (!previous || priority > previous.priority) best.set(key, { priority, line });
+  }
+  // Insert selected candidates after the non-candidate SDP attributes. ICE
+  // candidates may appear anywhere after the m= line; append them before the
+  // end-of-candidates marker (or at the end when it is absent).
+  const selected = [...best.values()].map((v) => v.line);
+  const end = kept.indexOf('a=end-of-candidates');
+  if (end >= 0) kept.splice(end, 0, ...selected);
+  else kept.push(...selected);
+  return kept.join('\r\n') + '\r\n';
 }
 
 export async function encodeSignal(p: Omit<SignalPayload, 'v'>): Promise<string> {
