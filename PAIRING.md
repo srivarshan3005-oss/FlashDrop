@@ -1,6 +1,6 @@
 # Pairing
 
-FlashDrop uses QR-only manual signaling. No account or signaling server is required. A QR code contains a compressed WebRTC offer or answer and expires after 10 minutes. It never contains file contents or names.
+FlashDrop uses QR-only manual signaling. No account or signaling server is required. Public STUN is enabled by default to improve connections across different networks. A QR code contains a compressed WebRTC offer or answer and expires after 10 minutes. It never contains file contents or names.
 
 1. Sender chooses files → **Create connection** → displays the sender QR.
 2. Receiver opens **Receive** and scans the sender QR with the device camera.
