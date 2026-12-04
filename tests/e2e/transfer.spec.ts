@@ -21,10 +21,11 @@ async function open(browser: Browser, path: string) {
 }
 
 async function installQrCamera(page: Page, qrDataUrl: string) {
-  await page.evaluate(async (dataUrl) => {
+  // The scanner starts during the next navigation. Install the camera stub as
+  // an init script so it survives that navigation (page.evaluate would be lost).
+  await page.addInitScript(async (dataUrl) => {
     const devices = navigator.mediaDevices;
     // Exercise the same jsQR fallback used by browsers without BarcodeDetector.
-    // Chromium's native detector does not reliably decode a synthetic canvas stream.
     Object.defineProperty(window, 'BarcodeDetector', { configurable: true, value: undefined });
     Object.defineProperty(devices, 'getUserMedia', {
       configurable: true,
@@ -40,8 +41,6 @@ async function installQrCamera(page: Page, qrDataUrl: string) {
         const paint = () => context.drawImage(image, 0, 0, canvas.width, canvas.height);
         paint();
         const stream = canvas.captureStream(12);
-        // A canvas stream only emits a new frame after it is painted. Keep the
-        // QR frame live until the scanner detects it and stops the camera.
         const timer = window.setInterval(paint, 80);
         stream.getTracks().forEach((track) => track.addEventListener('ended', () => window.clearInterval(timer), { once: true }));
         return stream;
