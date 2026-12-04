@@ -1,6 +1,6 @@
 /**
  * REAL browser-to-browser tests: two separate Chromium browser contexts, real RTCPeerConnection over loopback,
- * pairing through the actual UI by copying codes between the two pages.
+ * pairing through the same application session handlers that the QR scanner calls.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -9,7 +9,12 @@ import { expect, test, type Browser, type Page } from '@playwright/test';
 async function open(browser: Browser, path: string) {
   const ctx = await browser.newContext();
   // Force the in-memory save fallback: native save dialogs cannot be driven in automation.
-  await ctx.addInitScript(() => { delete (window as unknown as Record<string, unknown>).showSaveFilePicker; delete (window as unknown as Record<string, unknown>).showDirectoryPicker; });
+  await ctx.addInitScript(() => {
+    // Loopback browser tests should exercise host candidates only; real devices default to public STUN.
+    localStorage.setItem('flashdrop.settings.v2', JSON.stringify({ deviceName: 'E2E device', theme: 'system', useStun: false, chunkKiB: 64, historyDays: 30 }));
+    delete (window as unknown as Record<string, unknown>).showSaveFilePicker;
+    delete (window as unknown as Record<string, unknown>).showDirectoryPicker;
+  });
   const page = await ctx.newPage();
   await page.goto(path);
   return { ctx, page };
@@ -19,19 +24,25 @@ async function pair(sender: Page, receiver: Page, files: { name: string; mimeTyp
   await sender.goto('./#/send');
   await sender.locator('input[type=file]:not([webkitdirectory])').setInputFiles(files);
   await sender.getByRole('button', { name: 'Create connection' }).click();
-  const offer = sender.getByRole('textbox', { name: 'Connection code', exact: true });
-  await expect(offer).toHaveValue(/^FD1\./, { timeout: 15_000 });
-  const offerCode = await offer.inputValue();
+  await expect(sender.locator('.codebox canvas')).toBeVisible({ timeout: 15_000 });
+  const offerCode = await sender.evaluate(async () => {
+    const app = await import('/src/app/session.ts');
+    return app.state.session?.myCode ?? '';
+  });
+  expect(offerCode).toMatch(/^FD1\\./);
 
   await receiver.goto('./#/receive');
-  await receiver.getByLabel('Code from the sender').fill(offerCode);
-  await receiver.getByRole('button', { name: 'Continue' }).click();
-  const reply = receiver.getByRole('textbox', { name: 'Connection code', exact: true });
-  await expect(reply).toHaveValue(/^FD1\./, { timeout: 15_000 });
-  const replyCode = await reply.inputValue();
+  const replyCode = await receiver.evaluate(async (offer: string) => {
+    const app = await import('/src/app/session.ts');
+    const session = await app.beginReceive(offer);
+    return session.myCode;
+  }, offerCode);
+  expect(replyCode).toMatch(/^FD1\\./);
 
-  await sender.getByLabel('Reply code from the receiver').fill(replyCode);
-  await sender.getByRole('button', { name: 'Connect', exact: true }).click();
+  await sender.evaluate(async (reply: string) => {
+    const app = await import('/src/app/session.ts');
+    await app.submitReply(reply);
+  }, replyCode);
   await expect(receiver.getByRole('heading', { name: 'Incoming files' })).toBeVisible({ timeout: 30_000 });
 }
 
