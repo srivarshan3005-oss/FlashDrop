@@ -71,18 +71,15 @@ export function sendScreen(): Screen {
   const filesSection = h('div', { class: 'stack' }, empty, list, total, h('div', { class: 'row' }, makeBtn, clearBtn));
 
   const code = codePanel();
-  const reply = h('textarea', { 'aria-label': 'Reply code from the receiver', placeholder: 'Paste the receiver’s reply code here', spellcheck: false, autocapitalize: 'off' });
   const replyErr = h('div', { class: 'notice bad', role: 'alert', hidden: true });
-  const connectBtn = h('button', { class: 'btn primary' }, icon('link'), 'Connect');
-  const pasteBtn = h('button', { class: 'btn', onclick: async () => { try { reply.value = await navigator.clipboard.readText(); } catch { toast('Paste is blocked here. Press Ctrl+V or long-press in the box.', 'info'); } } }, 'Paste');
-  const scanBtn = h('button', { class: 'btn', onclick: () => go('/scan/send') }, icon('scan'), 'Scan reply QR');
+  const scanBtn = h('a', { class: 'btn primary', href: '#/scan/send' }, icon('scan'), 'Scan receiver QR');
   const restartBtn = h('button', { class: 'btn ghost', onclick: () => { endSession(); update(); } }, 'Start over');
   const connStatus = h('p', { class: 'label', role: 'status' });
   const w = wire();
   const verifyBox = h('div', { class: 'panel', hidden: true }, h('p', { class: 'muted small' }, 'Verification code. Ask the receiver to confirm it matches on their screen.'), h('div', { class: 'verify', id: 'verify-send' }));
   const stepsEl = h('ol', { class: 'steps' },
-    h('li', { id: 'step-show' }, h('div', { class: 'stack' }, h('h3', null, 'Show this code to the receiver'), h('p', { class: 'muted' }, 'They open Receive on their device and scan it or paste it.'), code.el)),
-    h('li', { id: 'step-reply' }, h('div', { class: 'stack' }, h('h3', null, 'Enter the receiver’s reply'), h('p', { class: 'muted' }, 'Their device shows a reply code. Scan it or paste it here.'), reply, replyErr, h('div', { class: 'row' }, pasteBtn, scanBtn, connectBtn))));
+    h('li', { id: 'step-show' }, h('div', { class: 'stack' }, h('h3', null, 'Let the receiver scan this QR'), h('p', { class: 'muted' }, 'On the other device, open Receive and scan this QR code.'), code.el)),
+    h('li', { id: 'step-reply' }, h('div', { class: 'stack' }, h('h3', null, 'Scan the receiver’s QR'), h('p', { class: 'muted' }, 'When the receiver shows their reply QR, scan it with this device.'), replyErr, scanBtn)));
   const conn = h('div', { class: 'panel stack' }, h('div', { class: 'row spread' }, h('h2', null, 'Connect'), restartBtn), w.el, connStatus, stepsEl);
   const tv = transferView();
   const xfer = h('div', { class: 'panel stack' }, h('h2', null, 'Transfer'), verifyBox, tv.el);
@@ -99,22 +96,14 @@ export function sendScreen(): Screen {
     await beginSend(selection.items.slice());
     makeBtn.disabled = false;
   };
-  connectBtn.onclick = async () => {
-    replyErr.hidden = true;
-    connectBtn.disabled = true;
-    try {
-      await submitReply(reply.value);
-    } catch (e) {
-      replyErr.hidden = false;
-      replyErr.textContent = errText(e);
-    }
-    connectBtn.disabled = false;
-  };
-
   const timer = setInterval(() => update(), 1000);
   function update() {
     const sc = state.scanned;
-    if (sc && sc.target === 'send') { reply.value = sc.code; state.scanned = null; }
+    if (sc && sc.target === 'send') {
+      state.scanned = null;
+      replyErr.hidden = true;
+      void submitReply(sc.code).catch((e) => { replyErr.hidden = false; replyErr.textContent = errText(e); });
+    }
     clear(list);
     selection.items.forEach((it, i) => list.append(fileRow(it.path.join('/'), it.file.size, it.file.type, h('button', { class: 'btn small ghost icon-btn', 'aria-label': `Remove ${it.path.join('/')}`, onclick: () => { selection.items.splice(i, 1); update(); } }, icon('x', 18)))));
     list.hidden = !selection.items.length;
@@ -132,10 +121,8 @@ export function sendScreen(): Screen {
     (verifyBox.querySelector('#verify-send') as HTMLElement).textContent = s?.peer.verification ?? '';
     if (s) {
       stepsEl.hidden = connected === true || s.peerState === 'failed';
-      const left = s.codeCreatedAt + 600_000 - Date.now();
       (stepsEl.querySelector('#step-reply') as HTMLElement).classList.toggle('todo', !s.myCode);
       void code.set(s.myCode, s.codeCreatedAt);
-      connectBtn.disabled = left <= 0 || s.peerState !== 'waiting-for-reply';
       const txt = s.peerState === 'failed' ? s.error : s.peerState === 'connecting' ? `Connecting to ${s.peer.peerName}…` : s.peerState === 'connected' ? `Connected to ${s.peer.peerName}` : s.peerState === 'gathering' || s.peerState === 'new' ? 'Preparing your code…' : 'Waiting for the receiver’s reply.';
       connStatus.textContent = txt;
       w.set(s.peerState === 'failed' ? 'bad' : s.peerState === 'connected' ? 'linked' : 'idle', 0, s.peer.peerName, txt);
@@ -152,20 +139,9 @@ export function sendScreen(): Screen {
 
 /* --------------------------------------------------------------- receive */
 export function receiveScreen(): Screen {
-  const input = h('textarea', { 'aria-label': 'Code from the sender', placeholder: 'Paste the sender’s code here', spellcheck: false, autocapitalize: 'off' });
   const err = h('div', { class: 'notice bad', role: 'alert', hidden: true });
-  const go1 = h('button', { class: 'btn primary' }, icon('link'), 'Continue');
-  const pasteBtn = h('button', { class: 'btn', onclick: async () => { try { input.value = await navigator.clipboard.readText(); } catch { toast('Paste is blocked here. Press Ctrl+V or long-press in the box.', 'info'); } } }, 'Paste');
-  const scanBtn = h('button', { class: 'btn', onclick: () => go('/scan/receive') }, icon('scan'), 'Scan sender’s QR');
-  const connect = async () => {
-    err.hidden = true;
-    go1.disabled = true;
-    try { await beginReceive(input.value); } catch (e) { err.hidden = false; err.textContent = errText(e); }
-    go1.disabled = false;
-    update();
-  };
-  go1.onclick = connect;
-  const step1 = h('div', { class: 'panel stack' }, h('h2', null, 'Enter the sender’s code'), h('p', { class: 'muted' }, 'The sender opens Send, chooses files, and shows a code or QR. Scan it or paste it here.'), input, err, h('div', { class: 'row' }, pasteBtn, scanBtn, go1));
+  const scanBtn = h('a', { class: 'btn primary', href: '#/scan/receive' }, icon('scan'), 'Scan sender QR');
+  const step1 = h('div', { class: 'panel stack' }, h('h2', null, 'Scan the sender’s QR code'), h('p', { class: 'muted' }, 'On the sender’s device, open Send, choose files, and show the QR code. Scan it with this device’s camera.'), err, scanBtn);
 
   const code = codePanel();
   const w = wire();
@@ -205,7 +181,11 @@ export function receiveScreen(): Screen {
   const timer = setInterval(() => update(), 1000);
   function update() {
     const sc = state.scanned;
-    if (sc && sc.target === 'receive') { input.value = sc.code; state.scanned = null; void connect(); }
+    if (sc && sc.target === 'receive') {
+      state.scanned = null;
+      err.hidden = true;
+      void beginReceive(sc.code).catch((e) => { err.hidden = false; err.textContent = errText(e); update(); });
+    }
     const s = state.session?.role === 'receive' ? state.session : null;
     const connected = s?.peerState === 'connected';
     step1.hidden = !!s && s.peerState !== 'failed';
@@ -215,7 +195,7 @@ export function receiveScreen(): Screen {
     xfer.hidden = !(connected && s?.progress && s.incoming && s.progress.state !== 'awaiting-approval');
     if (s) {
       void code.set(s.myCode, s.codeCreatedAt);
-      const txt = s.peerState === 'failed' ? s.error : `Connecting to ${s.peer.peerName}. Waiting for the sender to enter your reply.`;
+      const txt = s.peerState === 'failed' ? s.error : `Connecting to ${s.peer.peerName}. Waiting for the connection to complete.`;
       status.textContent = txt;
       status.className = s.peerState === 'failed' ? 'notice bad' : 'label';
       w.set(s.peerState === 'failed' ? 'bad' : 'idle', 0, s.peer.peerName, txt);
@@ -255,11 +235,11 @@ export function pairScreen(): Screen {
     if (s) status.append(h('div', { class: 'row' }, h('a', { class: 'btn', href: s.role === 'send' ? '#/send' : '#/receive' }, 'Open'), h('button', { class: 'btn danger', onclick: () => endSession() }, 'Disconnect')));
     stun.textContent = state.settings.useStun ? 'Public STUN servers are on: devices on different networks can often connect, and the STUN provider sees your IP address.' : 'Local-network mode: both devices should be on the same Wi-Fi, hotspot or LAN. No third party is contacted.';
   };
-  const el = page('Pair devices', 'Two devices connect by exchanging two short codes. No server is involved.',
+  const el = page('Pair devices', 'Pair devices by scanning QR codes. No manual codes or server are involved.',
     h('ol', { class: 'steps' },
-      h('li', null, h('div', null, h('h3', null, 'Sender picks files'), h('p', { class: 'muted' }, 'On Send, choose files and press Create connection. A QR code and a text code appear.'))),
-      h('li', null, h('div', null, h('h3', null, 'Receiver enters the code'), h('p', { class: 'muted' }, 'On Receive, scan the QR or paste the text code. The receiver’s device makes a reply code.'))),
-      h('li', null, h('div', null, h('h3', null, 'Sender enters the reply'), h('p', { class: 'muted' }, 'Scan or paste the reply on the sender’s device. The devices connect directly.'))),
+      h('li', null, h('div', null, h('h3', null, 'Sender shows a QR'), h('p', { class: 'muted' }, 'On Send, choose files and press Create connection.'))),
+      h('li', null, h('div', null, h('h3', null, 'Receiver scans it'), h('p', { class: 'muted' }, 'On Receive, scan the sender’s QR code. The receiver then shows a reply QR.'))),
+      h('li', null, h('div', null, h('h3', null, 'Sender scans the reply'), h('p', { class: 'muted' }, 'Scan the receiver’s reply QR on the sender’s device. The devices connect directly.'))),
       h('li', null, h('div', null, h('h3', null, 'Compare the verification code'), h('p', { class: 'muted' }, 'Both screens show the same six digits. If they differ, someone altered a code: decline and start again.'))),
       h('li', null, h('div', null, h('h3', null, 'Receiver approves'), h('p', { class: 'muted' }, 'Files are only saved after the receiver accepts. Codes expire after 10 minutes.')))),
     h('div', { class: 'row' }, h('a', { class: 'btn primary', href: '#/send' }, icon('send'), 'Send'), h('a', { class: 'btn', href: '#/receive' }, icon('receive'), 'Receive')),
@@ -279,7 +259,7 @@ export function scanScreen(target: 'send' | 'receive'): Screen {
     state.scanned = { target, code: text };
     go(`/${target}`);
   }, (m) => { bad.hidden = false; bad.textContent = m; msg.textContent = 'Camera unavailable.'; }).then((s) => { sc = s; if (!bad.hidden) return; msg.textContent = target === 'send' ? 'Point the camera at the receiver’s reply QR code.' : 'Point the camera at the sender’s QR code.'; });
-  const el = page('Scan QR code', null, h('div', { class: 'stack' }, h('div', { class: 'scanner' }, video), msg, bad, h('a', { class: 'btn', href: `#/${target}` }, 'Back and paste instead')));
+  const el = page('Scan QR code', null, h('div', { class: 'stack' }, h('div', { class: 'scanner' }, video), msg, bad, h('a', { class: 'btn', href: `#/${target}` }, 'Back')));
   return { el, destroy: () => sc?.stop() };
 }
 
