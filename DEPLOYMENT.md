@@ -20,6 +20,23 @@ git switch feature/one-scan-signaling
 git log --oneline -5
 ```
 
+**If `git fetch` says `Repository lacks these prerequisite commits`**: the bundle only contains the new commits and needs the previous `main` (commit `36a8378`) to be in your clone. Your clone's `main` is probably at a different commit. Nothing is lost. Use the `source/` folder instead (no force-push, history kept):
+
+```powershell
+cd $HOME\Documents\FlashDrop
+git fetch origin
+git switch main
+git pull --ff-only
+git switch -c feature/one-scan-signaling
+# Replace the tracked files with the delivered snapshot, keeping .git:
+robocopy C:\path\to\FlashDrop-COMPLETE-FINAL\source . /E /XD node_modules dist dist-e2e .git .wrangler test-results
+git add -A
+git status          # review the list; it must not contain .env, tokens or node_modules
+git commit -m "One-scan pairing with automatic return signaling (Cloudflare Worker)"
+```
+
+`robocopy` exit codes 0-7 mean success. It does not delete files that exist only in your clone, so check `git status` for anything unexpected before committing.
+
 ## 2. Install and verify locally
 
 ```powershell
