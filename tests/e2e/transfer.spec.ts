@@ -1,18 +1,24 @@
 /**
- * REAL browser-to-browser tests: two separate Chromium browser contexts, real RTCPeerConnection over loopback,
- * pairing through the same application session handlers that the QR scanner calls.
+ * REAL end-to-end tests: separate Chromium browser contexts, real RTCPeerConnection over loopback, and the REAL
+ * signaling Worker (workerd via `wrangler dev`, Durable Objects included). Only the camera is simulated: the fake
+ * camera shows the exact QR image drawn on the sender's screen, decoded by the app's real scanner.
+ *
+ * What this does NOT prove: behaviour across real separate networks (NAT, mobile data, CGNAT) or on a physical phone.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { expect, test, type Browser, type Page } from '@playwright/test';
-import jsQR from 'jsqr';
+import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import QRCode from 'qrcode';
+import { cameraStarts, installQrCamera, QR_LABEL, readVisibleQrPayload } from './qr';
 
-async function open(browser: Browser, path: string) {
-  const ctx = await browser.newContext();
-  // Force the in-memory save fallback: native save dialogs cannot be driven in automation.
+const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
+type F = { name: string; mimeType: string; buffer: Buffer };
+
+async function open(browser: Browser, path = './', opts: { mobile?: boolean } = {}) {
+  const ctx = await browser.newContext(opts.mobile ? { viewport: { width: 390, height: 800 }, isMobile: true, hasTouch: true } : {});
   await ctx.addInitScript(() => {
-    // Loopback browser tests should exercise host candidates only; real devices default to public STUN.
+    // Loopback tests use host candidates only; real devices default to public STUN. Force the in-memory save fallback
+    // because native save dialogs cannot be driven in automation.
     localStorage.setItem('flashdrop.settings.v3', JSON.stringify({ deviceName: 'E2E device', theme: 'system', useStun: false, chunkKiB: 64, historyDays: 30 }));
     delete (window as unknown as Record<string, unknown>).showSaveFilePicker;
     delete (window as unknown as Record<string, unknown>).showDirectoryPicker;
@@ -22,121 +28,166 @@ async function open(browser: Browser, path: string) {
   return { ctx, page };
 }
 
-async function installQrCamera(page: Page, qrDataUrl: string) {
-  // Scanner screens are reached through hash navigation (`#/scan/...`), which keeps the same document and the
-  // in-memory pairing session. addInitScript would therefore never run, and a reload would lose the session.
-  // Install the fake camera directly in the live document instead; it stays in place across hash navigation.
-  await page.evaluate((dataUrl) => {
-    const devices = navigator.mediaDevices;
-    // Exercise the same jsQR fallback used by browsers without BarcodeDetector.
-    Object.defineProperty(window, 'BarcodeDetector', { configurable: true, value: undefined });
-    Object.defineProperty(devices, 'getUserMedia', {
-      configurable: true,
-      value: async () => {
-        const image = new Image();
-        image.src = dataUrl;
-        await image.decode();
-        const canvas = document.createElement('canvas');
-        canvas.width = image.naturalWidth;
-        canvas.height = image.naturalHeight;
-        const context = canvas.getContext('2d');
-        if (!context) throw new Error('Could not create fake camera canvas');
-        const paint = () => context.drawImage(image, 0, 0, canvas.width, canvas.height);
-        paint();
-        const stream = canvas.captureStream(12);
-        const timer = window.setInterval(paint, 80);
-        stream.getTracks().forEach((track) => track.addEventListener('ended', () => window.clearInterval(timer), { once: true }));
-        return stream;
-      },
-    });
-  }, qrDataUrl);
-}
-
-async function qrImage(page: Page) {
-  const canvas = page.getByLabel('Scan this QR code to pair devices');
-  await expect(canvas).toBeVisible({ timeout: 15_000 });
-  return canvas.evaluate((el: HTMLCanvasElement) => el.toDataURL('image/png'));
-}
-
-async function pair(sender: Page, receiver: Page, files: { name: string; mimeType: string; buffer: Buffer }[]) {
-  await sender.goto('./#/send');
+async function startSending(sender: Page, files: F[]) {
+  await sender.evaluate(() => { location.hash = '#/send'; }); // in-page navigation keeps the query string and the session
   await sender.locator('input[type=file]:not([webkitdirectory])').setInputFiles(files);
-  await sender.getByRole('button', { name: 'Create connection' }).click();
-  const offerQr = await qrImage(sender);
-
-  // Simulate the receiver's camera seeing the actual sender QR, then let the real scanner parse it.
-  await installQrCamera(receiver, offerQr);
-  await receiver.goto('./#/scan/receive');
-  // Wait until the camera reads the sender QR and the app navigates to Receive.
-  await expect(receiver).toHaveURL(/#\/receive$/, { timeout: 20_000 });
-  await expect(receiver.locator('.codebox canvas[aria-label="Scan this QR code to pair devices"]')).toBeVisible({ timeout: 20_000 });
-  const replyQr = await qrImage(receiver);
-
-  // Simulate the sender's camera seeing the actual receiver reply QR.
-  await installQrCamera(sender, replyQr);
-  await sender.goto('./#/scan/send');
-  // Wait until the camera reads the reply QR and the app navigates back to Send.
-  await expect(sender).toHaveURL(/#\/send$/, { timeout: 20_000 });
-  await expect(receiver.getByRole('heading', { name: 'Incoming files' })).toBeVisible({ timeout: 30_000 });
+  await sender.getByRole('button', { name: 'Create QR code' }).click();
+  const link = await readVisibleQrPayload(sender);
+  expect(link).toMatch(/^http:\/\/localhost:4173\/FlashDrop\/#\/join\/[\w-]{43}\.[\w-]{22}\.[\w-]{43}$/);
+  return link!;
 }
 
-test('two browsers: pair by scanning QR codes, receiver approves, files arrive byte-identical', async ({ browser }) => {
-  const a = await open(browser, './');
-  const b = await open(browser, './');
+/** The receiver's one and only scan: the fake camera shows the sender's on-screen QR. */
+async function scanOnce(receiver: Page, sender: Page) {
+  const dataUrl = await qrCanvasDataUrl(sender);
+  await installQrCamera(receiver, dataUrl);
+  await receiver.evaluate(() => { location.hash = '#/scan'; });
+  await expect(receiver.getByRole('heading', { name: 'Incoming files' })).toBeVisible({ timeout: 20_000 });
+}
+const qrCanvasDataUrl = (p: Page) => p.getByLabel(QR_LABEL).evaluate((el: HTMLCanvasElement) => el.toDataURL('image/png'));
+
+async function downloads(page: Page) {
+  const names = await page.locator('a[download]').evaluateAll((els) => els.map((e) => e.getAttribute('download')));
+  const out: Record<string, string> = {};
+  for (const name of names as string[]) {
+    const [dl] = await Promise.all([page.waitForEvent('download'), page.locator(`a[download="${name}"]`).click()]);
+    out[name] = sha(readFileSync(await dl.path()));
+  }
+  return out;
+}
+const closeAll = (...c: BrowserContext[]) => Promise.all(c.map((x) => x.close()));
+
+test('ONE scan: sender shows one QR, receiver scans once, reviews, accepts; return signaling is automatic; files arrive byte-identical', async ({ browser }) => {
+  const a = await open(browser);
+  const b = await open(browser);
   const big = randomBytes(6 * 1024 * 1024 + 17);
   const small = Buffer.from('hello flashdrop');
-  await pair(a.page, b.page, [
+  await startSending(a.page, [
     { name: 'big.bin', mimeType: 'application/octet-stream', buffer: big },
     { name: 'note.txt', mimeType: 'text/plain', buffer: small },
   ]);
 
-  // verification codes match on both screens
-  const vSend = await a.page.locator('#verify-send').textContent();
-  const vRecv = await b.page.locator('.verify').first().textContent();
-  expect(vSend).toMatch(/^\d{3} \d{3}$/);
-  expect(vRecv).toBe(vSend);
+  // Sender: exactly one QR, and nothing on the page asks the sender to scan anything.
+  await expect(a.page.getByLabel(QR_LABEL)).toHaveCount(1);
+  await expect(a.page.getByRole('link', { name: /scan/i })).toHaveCount(0);
+  await expect(a.page.getByText('Waiting for the receiver to scan this QR code.')).toBeVisible();
 
-  // nothing is saved before approval
+  await scanOnce(b.page, a.page);
+
+  // Receiver reviews BEFORE anything is transferred.
+  await expect(b.page.locator('#review-from')).toContainText('E2E device wants to send you 2 items');
+  await expect(b.page.locator('#review-from')).toContainText(/6\.0 MB|6 MB|6\.00 MB/);
+  await expect(b.page.locator('#review-files')).toContainText('big.bin');
+  await expect(b.page.locator('#review-files')).toContainText('note.txt');
+  await expect(b.page.locator('#review-expiry')).toContainText('expires in');
+  await expect(a.page.getByText('Waiting for them to accept')).toBeVisible();
+  await expect(a.page.locator('#send-status')).not.toContainText(/Connected|Connecting/);
   await expect(b.page.locator('a[download]')).toHaveCount(0);
-  await expect(b.page.getByText('big.bin').first()).toBeVisible();
-  await b.page.getByRole('button', { name: /^Accept/ }).click();
+  await expect(b.page.getByLabel(QR_LABEL)).toHaveCount(0); // the receiver shows no QR at all
+
+  await b.page.getByRole('button', { name: 'Accept', exact: true }).click(); // the only action after the scan
 
   await expect(b.page.getByText('Received and verified')).toBeVisible({ timeout: 60_000 });
   await expect(a.page.getByText(/Delivered to .* and verified/)).toBeVisible({ timeout: 30_000 });
+  expect(await cameraStarts(b.page)).toBe(1); // scanned exactly once
+  await expect(a.page.getByLabel(QR_LABEL)).toHaveCount(1); // still exactly one QR element on the sender: there was never a second
+  await expect(a.page.getByLabel(QR_LABEL)).toBeHidden(); // and it is no longer shown once connected
+  expect(await a.page.evaluate(() => (window as unknown as { __cameraStarts?: number }).__cameraStarts ?? 0)).toBe(0); // sender never opened a camera
 
-  const names = await b.page.locator('a[download]').evaluateAll((els) => els.map((e) => e.getAttribute('download')));
-  expect(names).toEqual(['big.bin', 'note.txt']);
-  const hashes: string[] = [];
-  for (const name of names) {
-    const [dl] = await Promise.all([b.page.waitForEvent('download'), b.page.locator(`a[download="${name}"]`).click()]);
-    hashes.push(createHash('sha256').update(readFileSync(await dl.path())).digest('hex'));
-  }
-  expect(hashes).toEqual([createHash('sha256').update(big).digest('hex'), createHash('sha256').update(small).digest('hex')]);
-
-  // history recorded metadata on both sides
+  expect(await downloads(b.page)).toEqual({ 'big.bin': sha(big), 'note.txt': sha(small) });
   await a.page.goto('./#/history');
   await expect(a.page.getByText('big.bin').or(a.page.getByText('2 items')).first()).toBeVisible();
-  await a.ctx.close();
-  await b.ctx.close();
+  await closeAll(a.ctx, b.ctx);
 });
 
-test('two browsers: receiver declines and nothing is saved', async ({ browser }) => {
-  const a = await open(browser, './');
-  const b = await open(browser, './');
-  await pair(a.page, b.page, [{ name: 'secret.txt', mimeType: 'text/plain', buffer: Buffer.from('x') }]);
-  await b.page.getByRole('button', { name: 'Decline' }).click();
-  await expect(a.page.getByText(/Declined/)).toBeVisible({ timeout: 15_000 });
+test('direct connection is reported as direct (no relay) when both sides are on loopback', async ({ browser }) => {
+  const a = await open(browser);
+  const b = await open(browser);
+  await startSending(a.page, [{ name: 'p.txt', mimeType: 'text/plain', buffer: Buffer.from('path') }]);
+  await scanOnce(b.page, a.page);
+  await b.page.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect(a.page.getByText(/Delivered to .* and verified/)).toBeVisible({ timeout: 30_000 });
+  await expect(a.page.locator('#send-status')).not.toContainText('relay');
+  await closeAll(a.ctx, b.ctx);
+});
+
+test('large file (48 MiB) arrives byte-identical (chunking and backpressure)', async ({ browser }) => {
+  test.setTimeout(150_000);
+  const a = await open(browser);
+  const b = await open(browser);
+  const data = randomBytes(48 * 1024 * 1024);
+  await startSending(a.page, [{ name: 'large.bin', mimeType: 'application/octet-stream', buffer: data }]);
+  await scanOnce(b.page, a.page);
+  await b.page.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect(b.page.getByText('Received and verified')).toBeVisible({ timeout: 120_000 });
+  expect(await downloads(b.page)).toEqual({ 'large.bin': sha(data) });
+  await closeAll(a.ctx, b.ctx);
+});
+
+test('Reject: sender is told, nothing is saved, the QR code is dead afterwards', async ({ browser }) => {
+  const a = await open(browser);
+  const b = await open(browser);
+  const link = await startSending(a.page, [{ name: 'secret.txt', mimeType: 'text/plain', buffer: Buffer.from('x') }]);
+  await scanOnce(b.page, a.page);
+  await b.page.getByRole('button', { name: 'Reject' }).click();
+  await expect(b.page.locator('#recv-error')).toContainText('You rejected the transfer');
+  await expect(a.page.locator('#send-status')).toContainText('declined', { timeout: 15_000 });
   await expect(b.page.locator('a[download]')).toHaveCount(0);
-  await a.ctx.close();
-  await b.ctx.close();
+
+  // A third device that opens the same link afterwards finds nothing.
+  const c = await open(browser);
+  await c.page.goto(link);
+  await expect(c.page.locator('#recv-error')).toContainText(/not found|expired|already/i, { timeout: 15_000 });
+  await closeAll(a.ctx, b.ctx, c.ctx);
 });
 
-test('two browsers: receiver pauses, then sender cancels mid-transfer; nothing is saved', async ({ browser }) => {
-  const a = await open(browser, './');
-  const b = await open(browser, './');
-  await pair(a.page, b.page, [{ name: 'large.bin', mimeType: 'application/octet-stream', buffer: randomBytes(40 * 1024 * 1024) }]);
-  await b.page.getByRole('button', { name: /^Accept/ }).click();
-  await b.page.getByRole('button', { name: 'Pause' }).click(); // pausing makes the cancel deterministic
+test('a QR code works once: a second device opening the same link is refused', async ({ browser }) => {
+  const a = await open(browser);
+  const b = await open(browser);
+  const link = await startSending(a.page, [{ name: 'once.txt', mimeType: 'text/plain', buffer: Buffer.from('1') }]);
+  await scanOnce(b.page, a.page);
+  const thief = await open(browser);
+  await thief.page.goto(link);
+  await expect(thief.page.locator('#recv-error')).toContainText('already been scanned', { timeout: 15_000 });
+  await expect(thief.page.getByRole('heading', { name: 'Incoming files' })).toHaveCount(0);
+  // the legitimate receiver is unaffected and can still accept
+  await b.page.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect(b.page.getByText('Received and verified')).toBeVisible({ timeout: 30_000 });
+  await closeAll(a.ctx, b.ctx, thief.ctx);
+});
+
+test('opening the link with the phone camera app: review, token removed from the address bar, transfer works', async ({ browser }) => {
+  const a = await open(browser);
+  const data = Buffer.from('via camera app');
+  const link = await startSending(a.page, [{ name: 'cam.txt', mimeType: 'text/plain', buffer: data }]);
+  const b = await open(browser, link);
+  await expect(b.page.getByRole('heading', { name: 'Incoming files' })).toBeVisible({ timeout: 20_000 });
+  expect(b.page.url()).toMatch(/#\/receive$/); // the secret is gone from the URL and history
+  await b.page.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect(b.page.getByText('Received and verified')).toBeVisible({ timeout: 30_000 });
+  expect(await downloads(b.page)).toEqual({ 'cam.txt': sha(data) });
+  await closeAll(a.ctx, b.ctx);
+});
+
+test('mobile viewport receiver with simulated camera: scan, review, accept, no horizontal overflow', async ({ browser }) => {
+  const a = await open(browser);
+  const b = await open(browser, './', { mobile: true });
+  await startSending(a.page, [{ name: 'phone.txt', mimeType: 'text/plain', buffer: Buffer.from('to phone') }]);
+  await scanOnce(b.page, a.page);
+  const overflow = await b.page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(overflow).toBeLessThanOrEqual(0);
+  await b.page.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect(b.page.getByText('Received and verified')).toBeVisible({ timeout: 30_000 });
+  await closeAll(a.ctx, b.ctx);
+});
+
+test('receiver pauses, then sender cancels mid-transfer; nothing is saved', async ({ browser }) => {
+  const a = await open(browser);
+  const b = await open(browser);
+  await startSending(a.page, [{ name: 'large.bin', mimeType: 'application/octet-stream', buffer: randomBytes(40 * 1024 * 1024) }]);
+  await scanOnce(b.page, a.page);
+  await b.page.getByRole('button', { name: 'Accept', exact: true }).click();
+  await b.page.getByRole('button', { name: 'Pause' }).click();
   await a.page.bringToFront();
   await expect(a.page.getByText(/Paused by/)).toBeVisible({ timeout: 30_000 });
   await a.page.getByRole('button', { name: 'Cancel transfer' }).click();
@@ -144,46 +195,136 @@ test('two browsers: receiver pauses, then sender cancels mid-transfer; nothing i
   await b.page.bringToFront();
   await expect(b.page.getByText('Cancelled').first()).toBeVisible({ timeout: 15_000 });
   await expect(b.page.locator('a[download]')).toHaveCount(0);
-  await a.ctx.close();
-  await b.ctx.close();
+  await closeAll(a.ctx, b.ctx);
 });
 
-test('two browsers: closing the receiver fails the sender with a clear message', async ({ browser }) => {
-  const a = await open(browser, './');
-  const b = await open(browser, './');
-  await pair(a.page, b.page, [{ name: 'large.bin', mimeType: 'application/octet-stream', buffer: randomBytes(40 * 1024 * 1024) }]);
-  await b.page.getByRole('button', { name: /^Accept/ }).click();
+test('closing the receiver mid-transfer fails the sender with a clear message', async ({ browser }) => {
+  const a = await open(browser);
+  const b = await open(browser);
+  await startSending(a.page, [{ name: 'large.bin', mimeType: 'application/octet-stream', buffer: randomBytes(40 * 1024 * 1024) }]);
+  await scanOnce(b.page, a.page);
+  await b.page.getByRole('button', { name: 'Accept', exact: true }).click();
   await expect(a.page.getByText(/Sending to/)).toBeVisible({ timeout: 30_000 });
   await b.ctx.close();
-  await expect(a.page.getByRole('alert').filter({ hasText: /lost|closed/i }).or(a.page.getByText(/lost|closed/i)).first()).toBeVisible({ timeout: 45_000 });
+  await expect(a.page.getByText(/lost|closed/i).first()).toBeVisible({ timeout: 45_000 });
   await a.ctx.close();
 });
 
-test('sender QR box stays hidden while the code is prepared, then encodes a decodable FlashDrop payload', async ({ browser }) => {
-  const { ctx, page } = await open(browser, './#/send');
-  await page.locator('input[type=file]:not([webkitdirectory])').setInputFiles([{ name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') }]);
-  await page.getByRole('button', { name: 'Create connection' }).click();
-  const canvas = page.getByLabel('Scan this QR code to pair devices');
-  // While ICE gathering is running there must be no blank QR box and no false "expired" message.
-  await expect(page.getByText('Preparing your QR code…')).toBeVisible();
-  await expect(canvas).toBeHidden();
-  await expect(page.getByText(/has expired/)).toHaveCount(0);
-  // Once ready, the drawn QR must be readable by the same jsQR decoder the scanner uses.
-  await expect(canvas).toBeVisible({ timeout: 20_000 });
-  const img = await canvas.evaluate((el: HTMLCanvasElement) => {
-    const d = el.getContext('2d')!.getImageData(0, 0, el.width, el.height);
-    return { w: d.width, h: d.height, data: Array.from(d.data) };
+test('the sender cancelling before the receiver accepts is reported to the receiver', async ({ browser }) => {
+  const a = await open(browser);
+  const b = await open(browser);
+  await startSending(a.page, [{ name: 'c.txt', mimeType: 'text/plain', buffer: Buffer.from('c') }]);
+  await scanOnce(b.page, a.page);
+  await a.page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(b.page.locator('#recv-error')).toContainText(/cancelled|disconnected|offline/i, { timeout: 20_000 });
+  await closeAll(a.ctx, b.ctx);
+});
+
+test('signaling socket drops while the receiver is reviewing: it reconnects and the transfer still completes', async ({ browser }) => {
+  const a = await open(browser);
+  const b = await open(browser);
+  const data = Buffer.from('survives a dropped signaling connection');
+  await startSending(a.page, [{ name: 'drop.txt', mimeType: 'text/plain', buffer: data }]);
+  let serverSide: { close: () => void } | null = null;
+  await b.page.routeWebSocket(/\/v1\/sessions\//, (ws) => {
+    const server = ws.connectToServer();
+    if (!serverSide) serverSide = server; // remember the first socket only
+    ws.onMessage((m) => server.send(m));
+    server.onMessage((m) => ws.send(m));
   });
-  const decoded = jsQR(Uint8ClampedArray.from(img.data), img.w, img.h, { inversionAttempts: 'dontInvert' });
-  expect(decoded?.data.startsWith('FD1.')).toBe(true);
+  await scanOnce(b.page, a.page);
+  serverSide!.close(); // kill the receiver's signaling link right now
+  await b.page.waitForTimeout(1500); // reconnect delay is 500 ms
+  await expect(b.page.getByRole('heading', { name: 'Incoming files' })).toBeVisible();
+  await b.page.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect(b.page.getByText('Received and verified')).toBeVisible({ timeout: 30_000 });
+  expect(await downloads(b.page)).toEqual({ 'drop.txt': sha(data) });
+  await closeAll(a.ctx, b.ctx);
+});
+
+test('signaling service unreachable: sender sees a clear message, nothing is pretended', async ({ browser }) => {
+  const a = await open(browser);
+  await a.page.route('**/v1/sessions', (r) => r.abort('connectionrefused'));
+  await a.page.goto('./#/send');
+  await a.page.locator('input[type=file]:not([webkitdirectory])').setInputFiles({ name: 'x.txt', mimeType: 'text/plain', buffer: Buffer.from('x') });
+  await a.page.getByRole('button', { name: 'Create QR code' }).click();
+  await expect(a.page.locator('#send-status')).toContainText('Could not reach the FlashDrop connection service');
+  await expect(a.page.getByLabel(QR_LABEL)).toBeHidden(); // no QR is shown when no session exists
+  await a.ctx.close();
+});
+
+test('daily service limit and rate limit produce clear, different messages', async ({ browser }) => {
+  const a = await open(browser);
+  await a.page.goto('./#/send');
+  await a.page.locator('input[type=file]:not([webkitdirectory])').setInputFiles({ name: 'x.txt', mimeType: 'text/plain', buffer: Buffer.from('x') });
+  await a.page.route('**/v1/sessions', (r) => r.fulfill({ status: 429, contentType: 'application/json', body: JSON.stringify({ error: 'service-busy' }) }));
+  await a.page.getByRole('button', { name: 'Create QR code' }).click();
+  await expect(a.page.locator('#send-status')).toContainText('daily limit');
+  await a.page.getByRole('button', { name: 'Try again' }).click();
+  await a.page.unroute('**/v1/sessions');
+  await a.page.route('**/v1/sessions', (r) => r.fulfill({ status: 429, contentType: 'application/json', body: JSON.stringify({ error: 'rate-limited' }) }));
+  await a.page.getByRole('button', { name: 'Create QR code' }).click();
+  await expect(a.page.locator('#send-status')).toContainText('Too many connections');
+  await a.ctx.close();
+});
+
+test.describe('scanner rejects bad QR codes and stays on the scan screen', () => {
+  const sid = 'A'.repeat(43), tok = 'B'.repeat(22), fp = 'C'.repeat(43);
+  const cases: [string, string, RegExp][] = [
+    ['not a FlashDrop link', 'https://example.com/not-flashdrop', /different app or website/],
+    ['plain text', 'hello world', /not a FlashDrop QR code/],
+    ['old two-scan code', 'FD1.eJxjYGBgAAAABAAB', /older version/],
+    ['other website with a join-shaped link', `https://evil.example/FlashDrop/#/join/${sid}.${tok}.${fp}`, /different app or website/],
+    ['damaged link (token truncated)', `http://localhost:4173/FlashDrop/#/join/${sid}.${tok.slice(0, 10)}.${fp}`, /damaged or incomplete/],
+  ];
+  for (const [name, payload, msg] of cases) {
+    test(name, async ({ browser }) => {
+      const { ctx, page } = await open(browser);
+      await installQrCamera(page, await QRCode.toDataURL(payload, { width: 360, margin: 2 }));
+      await page.goto('./#/scan');
+      await expect(page.locator('#scan-error')).toContainText(msg, { timeout: 20_000 });
+      await expect(page).toHaveURL(/#\/scan$/);
+      await ctx.close();
+    });
+  }
+});
+
+test('camera permission denied: clear message, no crash', async ({ browser }) => {
+  const { ctx, page } = await open(browser);
+  await page.evaluate(() => Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { configurable: true, value: () => Promise.reject(new DOMException('denied', 'NotAllowedError')) }));
+  await page.goto('./#/scan');
+  await expect(page.locator('#scan-error')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('#scan-error')).toContainText(/camera/i);
+  await expect(page.getByRole('link', { name: 'Back' })).toBeVisible();
   await ctx.close();
 });
 
-test('scanner rejects a QR code that is not a FlashDrop code and stays on the scan screen', async ({ browser }) => {
-  const { ctx, page } = await open(browser, './');
-  await installQrCamera(page, await QRCode.toDataURL('https://example.com/not-flashdrop', { width: 320, margin: 2 }));
-  await page.goto('./#/scan/receive');
-  await expect(page.getByRole('alert')).toContainText('not a FlashDrop code', { timeout: 20_000 });
-  await expect(page).toHaveURL(/#\/scan\/receive$/);
-  await ctx.close();
+test('TURN relay: with direct paths disabled, credentials come from the Worker and the file still arrives byte-identical', async ({ browser }) => {
+  test.setTimeout(90_000);
+  const frames: string[] = [];
+  const a = await open(browser, './?relay=1');
+  const b = await open(browser, './?relay=1');
+  for (const p of [a.page, b.page]) {
+    await p.routeWebSocket(/\/v1\/sessions\//, (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((m) => { frames.push(String(m)); server.send(m); });
+      server.onMessage((m) => { frames.push(String(m)); ws.send(m); });
+    });
+  }
+  const data = randomBytes(2 * 1024 * 1024 + 5);
+  await startSending(a.page, [{ name: 'relayed.bin', mimeType: 'application/octet-stream', buffer: data }]);
+  await scanOnce(b.page, a.page);
+  await b.page.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect(b.page.getByText('Received and verified')).toBeVisible({ timeout: 60_000 });
+  await expect(a.page.getByText(/Delivered to .* and verified/)).toBeVisible({ timeout: 30_000 });
+  expect(await downloads(b.page)).toEqual({ 'relayed.bin': sha(data) });
+  // The sender reports (via the browser's own statistics) that the selected route is the relay.
+  await expect(a.page.locator('#send-status')).toContainText('through a relay server');
+  // Short-lived credentials were requested server-side with the secret token, once per side, with a 1 hour TTL.
+  const calls = (await (await fetch('http://127.0.0.1:8898/calls')).json()) as { authorised: boolean; ttl: number }[];
+  expect(calls.length).toBeGreaterThanOrEqual(2);
+  expect(calls.every((c) => c.authorised && c.ttl === 3600)).toBe(true);
+  // The Cloudflare API token never reached either browser.
+  expect(frames.join('')).not.toContain('e2e-secret-token');
+  await closeAll(a.ctx, b.ctx);
 });

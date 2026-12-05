@@ -1,156 +1,275 @@
-import { stripControl } from './sanitize';
+import { parseClientFrame, type RelayMessage, type Role } from '../shared/signaling-protocol';
+import type { SignalingConfig } from './config';
 
 /**
- * Serverless signaling: a WebRTC session description is packed into a short
- * text payload ("FD1.<base64url of deflated JSON>") that is shown as a QR code and read by scanning it with the camera.
- * FlashDrop has no typed, pasted or copied code entry: QR scanning is the only pairing method.
+ * Client for the FlashDrop signaling Worker. It carries connection metadata only (manifest, SDP, ICE, accept/reject).
+ * File contents never touch it. Tokens are sent in the first WebSocket message, never in a URL.
  */
 
-export const CODE_PREFIX = 'FD1.';
-export const CODE_TTL_MS = 10 * 60 * 1000;
-export const MAX_CODE_LENGTH = 20_000;
+export type SignalCode =
+  | 'unconfigured'
+  | 'unreachable'
+  | 'busy'
+  | 'rate-limited'
+  | 'not-found'
+  | 'expired'
+  | 'unauthorized'
+  | 'already-used'
+  | 'replaced'
+  | 'protocol';
 
-export type SignalKind = 'offer' | 'answer';
-export interface SignalPayload {
-  v: 1;
-  k: SignalKind;
-  sdp: string;
-  /** creation time (ms since epoch) */
-  c: number;
-  /** device label shown to the other person */
-  n: string;
+export class SignalError extends Error {
+  constructor(message: string, readonly code: SignalCode) {
+    super(message);
+  }
 }
 
-export class SignalError extends Error {}
-
-function b64urlEncode(bytes: Uint8Array): string {
-  let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+export interface SessionTicket {
+  id: string;
+  senderToken: string;
+  joinToken: string;
+  ttlMs: number;
+  turn: boolean;
 }
-function b64urlDecode(s: string): Uint8Array {
-  const pad = s.length % 4 === 0 ? '' : '='.repeat(4 - (s.length % 4));
-  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + pad);
-  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+export interface ReadyInfo {
+  /** milliseconds until the session expires, measured by the server (no device clocks involved) */
+  remainingMs: number;
+  turn: boolean;
+  peer: boolean;
+  receiverToken?: string;
 }
 
-async function pipe(data: Uint8Array, stream: CompressionStream | DecompressionStream, maxOut = 200_000): Promise<Uint8Array> {
-  const writer = stream.writable.getWriter();
-  void writer.write(data as unknown as BufferSource).catch(() => {});
-  void writer.close().catch(() => {});
-  const reader = stream.readable.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.length;
-    if (total > maxOut) {
-      await reader.cancel();
-      throw new SignalError('Connection code is too large');
+export interface SignalChannel {
+  send(m: RelayMessage): void;
+  requestTurn(): Promise<RTCIceServer[] | null>;
+  close(): void;
+  onMessage: (m: RelayMessage) => void;
+  onPeer: (state: 'joined' | 'left') => void;
+  /** Called after the socket dropped and was re-established; the caller should replay what it already sent. */
+  onResume: () => void;
+  /** Permanent close. `error` is null when this side closed the channel. */
+  onClose: (error: SignalError | null) => void;
+}
+
+export interface SignalingApi {
+  createSession(): Promise<SessionTicket>;
+  open(id: string, role: Role, token: string): Promise<{ channel: SignalChannel; ready: ReadyInfo }>;
+}
+
+export const MESSAGES = {
+  unconfigured: 'This copy of FlashDrop has no signaling service configured, so it cannot start a connection.',
+  unreachable: 'Could not reach the FlashDrop connection service. Check your internet connection and try again.',
+  busy: 'FlashDrop’s free connection service is at its daily limit. Try again tomorrow.',
+  rateLimited: 'Too many connections were started from this network. Wait a few minutes and try again.',
+  notFound: 'This transfer request was not found. It may have expired or already been used. Ask the sender to create a new QR code.',
+  expired: 'This transfer request has expired. Ask the sender to create a new QR code.',
+  unauthorized: 'This QR code is not valid.',
+  alreadyUsed: 'This QR code has already been scanned by a device. Ask the sender to create a new one.',
+  replaced: 'This transfer was opened in another tab or window.',
+} as const;
+
+const FATAL_SERVER_CODES: Record<string, SignalError> = {
+  expired: new SignalError(MESSAGES.expired, 'expired'),
+  unauthorized: new SignalError(MESSAGES.unauthorized, 'unauthorized'),
+  'already-used': new SignalError(MESSAGES.alreadyUsed, 'already-used'),
+  replaced: new SignalError(MESSAGES.replaced, 'replaced'),
+};
+const RECONNECT_DELAYS_MS = [500, 1500, 3000];
+const OPEN_TIMEOUT_MS = 10_000;
+const TURN_TIMEOUT_MS = 8_000;
+
+export class WsSignaling implements SignalingApi {
+  constructor(private cfg: SignalingConfig | null, private WS: typeof WebSocket = WebSocket) {}
+
+  private need(): SignalingConfig {
+    if (!this.cfg) throw new SignalError(MESSAGES.unconfigured, 'unconfigured');
+    return this.cfg;
+  }
+
+  async createSession(): Promise<SessionTicket> {
+    const cfg = this.need();
+    let r: Response;
+    try {
+      r = await fetch(`${cfg.httpBase}/v1/sessions`, { method: 'POST', cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+    } catch {
+      throw new SignalError(MESSAGES.unreachable, 'unreachable');
     }
-    chunks.push(value);
-  }
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.length;
-  }
-  return out;
-}
-
-/** Remove SDP parts FlashDrop never uses (keeps codes short enough for a QR code). */
-export function slimSdp(sdp: string): string {
-  // Keep only the best candidate of each useful ICE type per media section.
-  // This keeps QR payloads small while preserving LAN (host) and cross-network
-  // direct connectivity (server-reflexive/STUN). TURN relay candidates are kept
-  // when a caller supplies them; peer-reflexive candidates are discovered later.
-  const lines = sdp.split(/\r?\n/).filter((l) => l !== '' && !/^a=(extmap|rtcp-fb|fmtp|rtpmap|ssrc|msid)/.test(l));
-  const best = new Map<string, { priority: number; line: string }>();
-  const kept: string[] = [];
-  let media = 0;
-  for (const line of lines) {
-    if (line.startsWith('m=')) {
-      media++;
-      best.clear();
-      kept.push(line);
-      continue;
+    if (r.status === 429) {
+      const b = (await r.json().catch(() => ({}))) as { error?: string };
+      throw b.error === 'service-busy' ? new SignalError(MESSAGES.busy, 'busy') : new SignalError(MESSAGES.rateLimited, 'rate-limited');
     }
-    if (!line.startsWith('a=candidate:')) {
-      kept.push(line);
-      continue;
+    if (!r.ok) throw new SignalError(MESSAGES.unreachable, 'unreachable');
+    const b = (await r.json().catch(() => null)) as Partial<SessionTicket> | null;
+    if (!b || typeof b.id !== 'string' || typeof b.senderToken !== 'string' || typeof b.joinToken !== 'string' || typeof b.ttlMs !== 'number') {
+      throw new SignalError('The connection service sent an unexpected reply.', 'protocol');
     }
-    const type = /\btyp\s+(host|srflx|relay|prflx)\b/.exec(line)?.[1];
-    if (!type || type === 'prflx') continue;
-    const priority = Number(/^a=candidate:\S+\s+\d+\s+\S+\s+(\d+)/.exec(line)?.[1] ?? 0);
-    const key = `${media}:${type}`;
-    const previous = best.get(key);
-    if (!previous || priority > previous.priority) best.set(key, { priority, line });
+    return { id: b.id, senderToken: b.senderToken, joinToken: b.joinToken, ttlMs: b.ttlMs, turn: b.turn === true };
   }
-  // Insert selected candidates after the non-candidate SDP attributes. ICE
-  // candidates may appear anywhere after the m= line; append them before the
-  // end-of-candidates marker (or at the end when it is absent).
-  const selected = [...best.values()].map((v) => v.line);
-  const end = kept.indexOf('a=end-of-candidates');
-  if (end >= 0) kept.splice(end, 0, ...selected);
-  else kept.push(...selected);
-  return kept.join('\r\n') + '\r\n';
+
+  async open(id: string, role: Role, token: string): Promise<{ channel: SignalChannel; ready: ReadyInfo }> {
+    const cfg = this.need();
+    const ch = new WsChannel(cfg, this.WS, id, role, token);
+    const ready = await ch.connectFirst();
+    return { channel: ch, ready };
+  }
 }
 
-export async function encodeSignal(p: Omit<SignalPayload, 'v'>): Promise<string> {
-  const json = JSON.stringify({ ...p, v: 1, sdp: slimSdp(p.sdp) });
-  const packed = await pipe(new TextEncoder().encode(json), new CompressionStream('deflate-raw'));
-  return CODE_PREFIX + b64urlEncode(packed);
-}
+class WsChannel implements SignalChannel {
+  onMessage: SignalChannel['onMessage'] = () => {};
+  onPeer: SignalChannel['onPeer'] = () => {};
+  onResume: SignalChannel['onResume'] = () => {};
+  onClose: SignalChannel['onClose'] = () => {};
 
-/** Decode and validate an untrusted connection code. */
-export async function decodeSignal(
-  code: string,
-  expect?: SignalKind,
-  now: number = Date.now(),
-): Promise<SignalPayload> {
-  const text = code.replace(/\s+/g, '');
-  if (text.length > MAX_CODE_LENGTH) throw new SignalError('That QR code is too long to be a FlashDrop code.');
-  if (!text.startsWith(CODE_PREFIX)) throw new SignalError('That is not a FlashDrop QR code.');
-  let obj: unknown;
-  try {
-    const raw = await pipe(b64urlDecode(text.slice(CODE_PREFIX.length)), new DecompressionStream('deflate-raw'));
-    obj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
-  } catch (e) {
-    if (e instanceof SignalError) throw e;
-    throw new SignalError('The QR code is damaged or incomplete. Scan it again.');
-  }
-  const o = obj as Partial<SignalPayload> | null;
-  if (!o || o.v !== 1 || (o.k !== 'offer' && o.k !== 'answer') || typeof o.sdp !== 'string' || typeof o.c !== 'number' || typeof o.n !== 'string') {
-    throw new SignalError('The code has an unexpected format.');
-  }
-  if (!/^v=0\r?\n/.test(o.sdp) || o.sdp.length > 60_000 || !o.sdp.includes('m=application')) {
-    throw new SignalError('The code does not describe a data connection.');
-  }
-  if (expect && o.k !== expect) {
-    throw new SignalError(expect === 'offer' ? 'That is a reply QR code. The receiver needs to scan the sender’s QR code instead.' : 'That is a sender QR code. The sender needs to scan the receiver’s reply QR code instead.');
-  }
-  const age = now - o.c;
-  if (age > CODE_TTL_MS) throw new SignalError('This code has expired. Create a new connection.');
-  if (age < -2 * 60_000) throw new SignalError('This code is dated in the future. Check the clock on the other device.');
-  return { v: 1, k: o.k, sdp: o.sdp, c: o.c, n: stripControl(o.n).slice(0, 60) || 'Unknown device' };
-}
+  private ws: WebSocket | null = null;
+  private closedByUs = false;
+  private ended = false;
+  private attempt = 0;
+  private turnWaiter: ((s: RTCIceServer[] | null) => void) | null = null;
+  private firstReady: ((r: ReadyInfo) => void) | null = null;
+  private firstFail: ((e: SignalError) => void) | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** DTLS fingerprints found in an SDP. */
-export function fingerprints(sdp: string): string[] {
-  return [...sdp.matchAll(/^a=fingerprint:\S+ ([0-9A-Fa-f:]+)\s*$/gm)].map((m) => m[1].toUpperCase());
-}
+  constructor(private cfg: SignalingConfig, private WS: typeof WebSocket, private id: string, private role: Role, private token: string) {}
 
-/**
- * Short code both people can read aloud to confirm nobody swapped the connection codes.
- * Derived from both DTLS fingerprints, so it is identical on both devices and independent of who is sender.
- */
-export async function verificationCode(localSdp: string, remoteSdp: string): Promise<string> {
-  const all = [...fingerprints(localSdp), ...fingerprints(remoteSdp)].sort();
-  if (all.length < 2) return '—';
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(all.join('|'))));
-  const n = ((digest[0] << 24) | (digest[1] << 16) | (digest[2] << 8) | digest[3]) >>> 0;
-  const s = String(n % 1_000_000).padStart(6, '0');
-  return `${s.slice(0, 3)} ${s.slice(3)}`;
+  connectFirst(): Promise<ReadyInfo> {
+    return new Promise<ReadyInfo>((resolve, reject) => {
+      this.firstReady = resolve;
+      this.firstFail = reject;
+      this.dial();
+      setTimeout(() => {
+        if (this.firstFail) this.failFirst(new SignalError(MESSAGES.unreachable, 'unreachable'));
+      }, OPEN_TIMEOUT_MS);
+    });
+  }
+
+  private failFirst(e: SignalError) {
+    const f = this.firstFail;
+    this.firstFail = this.firstReady = null;
+    this.ended = true;
+    this.closedByUs = true;
+    try {
+      this.ws?.close();
+    } catch {
+      /* ignore */
+    }
+    f?.(e);
+  }
+
+  private dial() {
+    const ws = new this.WS(`${this.cfg.wsBase}/v1/sessions/${encodeURIComponent(this.id)}/ws`);
+    this.ws = ws;
+    ws.onopen = () => ws.send(JSON.stringify({ t: 'auth', role: this.role, token: this.token }));
+    ws.onmessage = (ev) => this.handle(ev.data);
+    ws.onclose = () => void this.onSocketClosed(ws);
+  }
+
+  private handle(data: unknown) {
+    if (typeof data !== 'string' || data.length > 70_000) return;
+    let o: Record<string, unknown>;
+    try {
+      o = JSON.parse(data) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    switch (o.t) {
+      case 'ready': {
+        const serverTime = Number(o.serverTime);
+        const expiresAt = Number(o.expiresAt);
+        const info: ReadyInfo = {
+          remainingMs: Number.isFinite(serverTime) && Number.isFinite(expiresAt) ? Math.max(0, expiresAt - serverTime) : 0,
+          turn: o.turn === true,
+          peer: o.peer === true,
+          receiverToken: typeof o.receiverToken === 'string' && /^[A-Za-z0-9_-]{22}$/.test(o.receiverToken) ? o.receiverToken : undefined,
+        };
+        if (info.receiverToken) this.token = info.receiverToken; // single-use join token is spent; reconnect with this one
+        this.attempt = 0;
+        if (this.firstReady) {
+          const f = this.firstReady;
+          this.firstReady = this.firstFail = null;
+          f(info);
+        } else this.onResume();
+        return;
+      }
+      case 'peer':
+        if (o.state === 'joined' || o.state === 'left') this.onPeer(o.state);
+        return;
+      case 'turn': {
+        const w = this.turnWaiter;
+        this.turnWaiter = null;
+        w?.(Array.isArray(o.iceServers) ? (o.iceServers as RTCIceServer[]) : null);
+        return;
+      }
+      case 'error': {
+        const fatal = typeof o.code === 'string' ? FATAL_SERVER_CODES[o.code] : undefined;
+        if (fatal) this.fatal(fatal);
+        return; // peer-absent / forbidden / bad-message are non-fatal; the replay logic recovers from lost messages
+      }
+    }
+    // Everything else must be a valid relay message coming from the other party.
+    if (o.t === 'auth' || o.t === 'turn-req') return;
+    const parsed = parseClientFrame(data);
+    if (parsed.ok && parsed.value.t !== 'auth' && parsed.value.t !== 'turn-req') this.onMessage(parsed.value);
+  }
+
+  private fatal(e: SignalError) {
+    if (this.firstFail) return this.failFirst(e);
+    if (this.ended) return;
+    this.ended = true;
+    this.closedByUs = true;
+    try {
+      this.ws?.close();
+    } catch {
+      /* ignore */
+    }
+    this.onClose(e);
+  }
+
+  private async onSocketClosed(ws: WebSocket) {
+    if (ws !== this.ws || this.closedByUs || this.ended) return;
+    if (this.firstFail) {
+      // Failed during the initial connect. Browsers hide the HTTP status of a failed upgrade, so probe the service.
+      const alive = await fetch(`${this.cfg.httpBase}/v1/health`, { cache: 'no-store', signal: AbortSignal.timeout(5000) }).then((r) => r.ok).catch(() => false);
+      return this.failFirst(alive ? new SignalError(MESSAGES.notFound, 'not-found') : new SignalError(MESSAGES.unreachable, 'unreachable'));
+    }
+    if (this.attempt >= RECONNECT_DELAYS_MS.length) {
+      this.ended = true;
+      return this.onClose(new SignalError(MESSAGES.unreachable, 'unreachable'));
+    }
+    const delay = RECONNECT_DELAYS_MS[this.attempt++];
+    this.retryTimer = setTimeout(() => {
+      if (!this.closedByUs && !this.ended) this.dial();
+    }, delay);
+  }
+
+  send(m: RelayMessage) {
+    if (this.ws?.readyState === 1) this.ws.send(JSON.stringify(m));
+  }
+
+  requestTurn(): Promise<RTCIceServer[] | null> {
+    if (this.ws?.readyState !== 1 || this.turnWaiter) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.turnWaiter = null;
+        resolve(null);
+      }, TURN_TIMEOUT_MS);
+      this.turnWaiter = (s) => {
+        clearTimeout(timer);
+        resolve(s);
+      };
+      this.ws!.send(JSON.stringify({ t: 'turn-req' }));
+    });
+  }
+
+  close() {
+    this.closedByUs = true;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    const was = this.ended;
+    this.ended = true;
+    try {
+      this.ws?.close(1000);
+    } catch {
+      /* ignore */
+    }
+    if (!was) this.onClose(null);
+  }
 }

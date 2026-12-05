@@ -16,3 +16,16 @@ Open the GitHub Pages URL in Chrome, Edge, Firefox or Safari. To install: Chrome
 If scripts are blocked: `Set-ExecutionPolicy -Scope Process Bypass`.
 
 No Docker or paid software is needed. The PowerShell scripts were written but **not executed on Windows during development** (they were authored in a Linux environment); report any problems as issues.
+
+
+## Run the whole thing locally (app + signaling Worker)
+
+```powershell
+npm ci
+npm ci --prefix worker
+npm --prefix worker run dev                                   # terminal 1: http://127.0.0.1:8787
+"VITE_SIGNALING_URL=http://127.0.0.1:8787" | Out-File -Encoding ascii .env.local
+npm run dev                                                   # terminal 2: http://localhost:5173/FlashDrop/
+```
+
+Open the app in two browser windows: one for Send, one for Receive (use *Receive*, or paste the QR link from the sender into the second window's address bar to simulate the phone's camera app). Cross-network and real-phone behaviour cannot be tested locally.

@@ -1,22 +1,21 @@
 # Architecture
 
 ```
-UI (src/ui)  →  session state (src/app/session.ts)  →  core (src/core)
-                                                        ├ signaling.ts  connection codes (offer/answer ↔ text)
-                                                        ├ rtc.ts        RTCPeerConnection + DataChannel wrapper (Peer)
-                                                        ├ transfer.ts   Sender / Receiver state machines
-                                                        ├ protocol.ts   message validation, limits, Channel interface
-                                                        ├ sink.ts       where received bytes go (disk file, folder, memory)
-                                                        ├ sanitize.ts   filename/path safety
-                                                        └ store.ts      settings + history (localStorage, metadata only)
+GitHub Pages (static PWA)  ──HTTPS/WSS──▶  Cloudflare Worker + Durable Objects  (metadata only, optional TURN credentials)
+        │                                              
+        └────── WebRTC data channel (encrypted) ◀──────▶ other device        direct, or via a TURN relay when blocked
 ```
 
-**One DataChannel** (`flashdrop`, ordered, reliable) carries JSON control messages (strings) and raw file chunks (ArrayBuffers). Flow: `offer` → receiver user decides → `accept`/`reject` → per file `file-start`, binary chunks, `file-end{sha256}` → receiver replies `file-result` → `done`. `pause`/`resume`/`cancel` can be sent by either side.
+| Layer | Files | Notes |
+|---|---|---|
+| UI | `src/ui/*`, `src/main.ts` | Vanilla TypeScript, hash routing, `#/join/...` deep link |
+| Session glue | `src/app/session.ts` | One `Session` per transfer; receiver approval handed to the engine |
+| Pairing | `src/core/pairing.ts` | `SenderPairing` / `ReceiverPairing` state machines; framework-free, unit tested with real WebRTC |
+| Signaling client | `src/core/signaling.ts` | WebSocket + REST client, reconnect, replay, TURN request |
+| Peer | `src/core/rtc.ts` | RTCPeerConnection wrapper: trickle ICE, pin check, restart, path detection |
+| Link | `src/core/signal-link.ts` | QR link build/parse/validate |
+| Shared protocol | `src/shared/signaling-protocol.ts` | Message schemas and validation, used by **both** browser and Worker |
+| Transfer engine | `src/core/transfer.ts`, `protocol.ts`, `sink.ts`, `sanitize.ts` | Unchanged chunking, backpressure, SHA-256, sinks |
+| Signaling service | `worker/src/index.ts` | `SessionRoom` and `Limiter` Durable Objects |
 
-**Memory bounds.** Sender reads the file in chunks via `Blob.slice`, never whole, and waits when `bufferedAmount` exceeds 1 MiB (backpressure). The receiver cannot throttle WebRTC directly, so when its processing queue exceeds 8 MiB it asks the sender to pause, and resumes below 2 MiB.
-
-**Progress honesty.** Sender progress is `bytesSent − bufferedAmount`; receiver progress is bytes written. Speed is a 3 s sliding window of those real counts. Nothing is simulated.
-
-**Roles.** The device that creates the first code is the sender for that connection; the other is the receiver. After a transfer finishes, more transfers can follow on the open connection.
-
-**Testability.** `Channel` is a minimal interface, so the engine is tested over an in-memory channel (mocked), over real WebRTC in Node (`werift`), and in real browsers (Playwright).
+The transfer engine was preserved; only how the connection is established changed. The old copy/scan-code signaling (`FD1.` payloads, `slimSdp`, verification code, offer/answer QR screens) was removed.

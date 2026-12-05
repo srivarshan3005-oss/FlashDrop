@@ -1,8 +1,22 @@
 # Privacy
 
-- Files are transferred directly between devices and are never uploaded to any server or cloud storage by FlashDrop.
-- No accounts, advertising, analytics, telemetry or error tracking. No AI services are used.
-- Stored locally in your browser: settings, device name, and (optionally, default 30 days) history of file names, sizes, times and peer device names. File contents are never stored. Delete history in Settings or History.
-- The app is hosted on GitHub Pages, so GitHub sees ordinary web-server requests for the app's files (IP address, user agent), under GitHub's own privacy policy.
-- Public STUN is **on by default** to improve cross-network connectivity. Your browser contacts Google (`stun.l.google.com`) and Cloudflare (`stun.cloudflare.com`) STUN servers, which learn your public IP address and port; they do not receive file contents. You can turn STUN off in Settings for local-only connections.
-- Connection codes contain network addresses and a device fingerprint. Share them only with the intended recipient.
+No accounts, ads, analytics, telemetry, cloud file storage or AI services. Files go device to device.
+
+## What each external service can see
+
+| Service | Used for | Can see | Cannot see |
+|---|---|---|---|
+| GitHub Pages | Serving the app | The usual web request data (IP, user agent) | Anything you transfer |
+| FlashDrop signaling Worker (Cloudflare) | Passing connection details after the QR scan | File names, sizes and the sender's device name (the manifest), IP addresses and network candidates, DTLS fingerprint, timing | File contents. Nothing is persisted or logged by the code; session state is deleted on completion or expiry |
+| STUN servers (Google, Cloudflare), if enabled in Settings (default on) | Learning your public address | Your IP address and port | Anything else |
+| TURN relay (Cloudflare), only if the operator enabled it **and** no direct route works | Relaying blocked connections | That an encrypted relay session exists, its volume and the two IP addresses | File contents (DTLS-encrypted end to end) |
+
+Cloudflare and Google operate under their own privacy policies and may keep standard network logs; that is outside this project's control.
+
+## On your device
+
+Device name, settings and optional history (names, sizes, times) in local storage. Delete history any time. File contents are never stored by FlashDrop.
+
+## Minimum data in the QR code
+
+Session id, one-time token and a certificate fingerprint. No file names, no personal information.

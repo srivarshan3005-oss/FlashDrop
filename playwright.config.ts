@@ -19,5 +19,12 @@ export default defineConfig({
       args: ['--disable-features=WebRtcHideLocalIpsWithMdns', ...extra],
     },
   },
-  webServer: { command: 'npm run preview', url: 'http://localhost:4173/FlashDrop/', reuseExistingServer: !process.env.CI, timeout: 60_000 },
+  webServer: [
+    // Test-only TURN server + stand-in for Cloudflare's credential API (see tests/e2e/turn-stack.mjs).
+    { command: 'node tests/e2e/turn-stack.mjs', url: 'http://127.0.0.1:8898/health', reuseExistingServer: !process.env.CI, timeout: 30_000 },
+    // Real signaling Worker (workerd via wrangler dev) with Durable Objects, started locally for the tests.
+    { command: 'npm --prefix worker run dev:test', url: 'http://127.0.0.1:8787/v1/health', reuseExistingServer: !process.env.CI, timeout: 90_000 },
+    // The app, built in e2e mode so it talks to that Worker.
+    { command: 'npm run build:e2e && npm run preview:e2e', url: 'http://localhost:4173/FlashDrop/', reuseExistingServer: !process.env.CI, timeout: 120_000 },
+  ],
 });

@@ -24,16 +24,25 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Install signaling Worker dependencies
+        run: npm ci --prefix worker
       - name: Type check
         run: npm run typecheck
+      - name: Type check signaling Worker
+        run: npm --prefix worker run typecheck
       - name: Lint
         run: npm run lint
       - name: Dependency audit (production dependencies)
         run: npm audit --omit=dev --audit-level=high
       - name: Unit and integration tests (Vitest)
         run: npm test
+      - name: Signaling Worker integration tests (real workerd via wrangler dev)
+        run: npm --prefix worker test
       - name: Build
         run: npm run build
+        env:
+          # Public URL of the deployed signaling Worker (Settings > Secrets and variables > Actions > Variables).
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
       - name: Validate build output
         run: |
           test -f dist/index.html
@@ -41,6 +50,16 @@ jobs:
           test -f dist/manifest.webmanifest
           grep -q '/FlashDrop/assets/' dist/index.html
           ! grep -R --include=*.html -E '(src|href)="/[^F]' dist || (echo 'root-relative path found' && exit 1)
+      - name: Require the signaling URL before deploying
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
+        run: |
+          if [ -z "$VITE_SIGNALING_URL" ]; then
+            echo "::error::Repository variable VITE_SIGNALING_URL is not set. Deploying would publish an app that cannot connect devices. See worker/README.md."
+            exit 1
+          fi
+          grep -q "connect-src 'self' $VITE_SIGNALING_URL" dist/index.html || (echo "::error::CSP in dist/index.html does not allow the signaling URL" && exit 1)
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
       - name: Browser tests (Playwright, includes real two-browser transfers)
@@ -84,5 +103,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+        env:
+          VITE_SIGNALING_URL: ${{ vars.VITE_SIGNALING_URL }}
       - name: Lighthouse CI
         run: npx --yes @lhci/cli@0.14.x autorun
