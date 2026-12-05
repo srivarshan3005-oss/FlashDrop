@@ -1,12 +1,13 @@
 import { h, icon, clear, toast } from './dom';
 import { startScanner, type Scanner } from './qr';
 import { addDropped, addFiles, codePanel, fileRow, selection, selectionTotal, transferView, wire, type Screen } from './components';
-import { acceptIncoming, beginReceive, beginSend, declineIncoming, endSession, sendMore, state, submitReply, updateSettings } from '../app/session';
+import { acceptIncoming, acceptTransfer, beginJoin, beginSend, declineIncoming, declineTransfer, endSession, peerLabel, sendMore, state, updateSettings } from '../app/session';
+import type { ReceiverPairing, SenderPairing } from '../core/pairing';
+import { parseJoinLink } from '../core/signal-link';
 import { createDirectorySink, createFileSink, MemorySink, supportsDirectoryPicker, supportsSaveFilePicker, type Sink } from '../core/sink';
 import { formatBytes, formatDuration, formatSpeed } from '../core/format';
 import { clearHistory, deleteHistoryEntry, loadHistory } from '../core/store';
 import { isPotentiallyExecutable } from '../core/sanitize';
-import { SignalError } from '../core/signaling';
 
 export const APP_VERSION = __APP_VERSION__;
 const go = (path: string) => (location.hash = `#${path}`);
@@ -14,7 +15,6 @@ const page = (title: string, lede: string | null, ...body: (Node | null)[]) => {
   const head = h('div', { class: 'page-head' }, h('h1', { tabindex: -1, id: 'page-title' }, title), lede ? h('p', null, lede) : null);
   return h('div', null, head, h('div', { class: 'stack-lg' }, ...body));
 };
-const errText = (e: unknown) => (e instanceof SignalError || e instanceof Error ? e.message : 'Something went wrong.');
 const memLimit = () => {
   const gb = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 2;
   return Math.min(1024, Math.max(128, gb * 256)) * 1024 * 1024;
@@ -37,7 +37,7 @@ export function homeScreen(deferredInstall: () => (() => Promise<void>) | null):
     h('div', { class: 'facts' },
       h('div', { class: 'fact' }, h('h3', null, 'Direct, not uploaded'), h('p', null, 'Files go device to device over an encrypted WebRTC connection. FlashDrop has no server that can see them.')),
       h('div', { class: 'fact' }, h('h3', null, 'You approve everything'), h('p', null, 'Nothing is saved until you accept, and every file is checked against a SHA-256 fingerprint.')),
-      h('div', { class: 'fact' }, h('h3', null, 'Works on the same Wi-Fi'), h('p', null, 'Pairing uses QR codes you scan between devices, so it needs no internet once the app has loaded. Across networks, see Help.'))),
+      h('div', { class: 'fact' }, h('h3', null, 'Works across networks'), h('p', null, 'The two devices do not need the same Wi-Fi. A small service passes connection details only, and files still go device to device.'))),
     h('div', { class: 'row' }, install, offline));
   const update = () => {
     const s = state.session;
@@ -51,6 +51,7 @@ export function homeScreen(deferredInstall: () => (() => Promise<void>) | null):
 }
 
 /* ------------------------------------------------------------------ send */
+const SENDER_BUSY = ['creating', 'waiting', 'joined', 'accepted', 'connecting'];
 export function sendScreen(): Screen {
   const list = h('ul', { class: 'files' });
   const total = h('p', { class: 'muted' });
@@ -66,44 +67,32 @@ export function sendScreen(): Screen {
   ['dragleave', 'drop'].forEach((ev) => empty.addEventListener(ev, (e) => { e.preventDefault(); empty.classList.remove('over'); }));
   empty.addEventListener('drop', (e) => { if ((e as DragEvent).dataTransfer) void addDropped((e as DragEvent).dataTransfer!); });
 
-  const makeBtn = h('button', { class: 'btn primary' }, 'Create connection');
+  const makeBtn = h('button', { class: 'btn primary', id: 'make-qr' }, 'Create QR code');
   const clearBtn = h('button', { class: 'btn ghost', onclick: () => { selection.items.length = 0; update(); } }, 'Clear list');
   const filesSection = h('div', { class: 'stack' }, empty, list, total, h('div', { class: 'row' }, makeBtn, clearBtn));
 
   const code = codePanel();
-  const replyErr = h('div', { class: 'notice bad', role: 'alert', hidden: true });
-  const scanBtn = h('a', { class: 'btn primary', href: '#/scan/send' }, icon('scan'), 'Scan receiver QR');
-  const restartBtn = h('button', { class: 'btn ghost', onclick: () => { endSession(); update(); } }, 'Start over');
-  const connStatus = h('p', { class: 'label', role: 'status' });
+  const restartBtn = h('button', { class: 'btn ghost', id: 'restart', onclick: () => { endSession(); update(); } }, 'Start over');
+  const connStatus = h('p', { class: 'label', role: 'status', id: 'send-status' });
   const w = wire();
-  const verifyBox = h('div', { class: 'panel', hidden: true }, h('p', { class: 'muted small' }, 'Verification code. Ask the receiver to confirm it matches on their screen.'), h('div', { class: 'verify', id: 'verify-send' }));
-  const stepsEl = h('ol', { class: 'steps' },
-    h('li', { id: 'step-show' }, h('div', { class: 'stack' }, h('h3', null, 'Let the receiver scan this QR'), h('p', { class: 'muted' }, 'On the other device, open Receive and scan this QR code.'), code.el)),
-    h('li', { id: 'step-reply' }, h('div', { class: 'stack' }, h('h3', null, 'Scan the receiver’s QR'), h('p', { class: 'muted' }, 'When the receiver shows their reply QR, scan it with this device.'), replyErr, scanBtn)));
-  const conn = h('div', { class: 'panel stack' }, h('div', { class: 'row spread' }, h('h2', null, 'Connect'), restartBtn), w.el, connStatus, stepsEl);
+  const qrStep = h('div', { class: 'stack', id: 'qr-step' }, h('h3', null, 'Let the receiver scan this QR code'), h('p', { class: 'muted' }, 'On the other device, open FlashDrop, tap Receive, and scan this code once. That is the only scan needed. The receiver then approves the files and everything else happens automatically.'), code.el);
+  const conn = h('div', { class: 'panel stack' }, h('div', { class: 'row spread' }, h('h2', null, 'Connect'), restartBtn), w.el, connStatus, qrStep);
   const tv = transferView();
-  const xfer = h('div', { class: 'panel stack' }, h('h2', null, 'Transfer'), verifyBox, tv.el);
+  const xfer = h('div', { class: 'panel stack' }, h('h2', null, 'Transfer'), tv.el);
 
-  makeBtn.onclick = async () => {
+  makeBtn.onclick = () => {
     if (!selection.items.length) return;
     const s = state.session;
-    if (s?.role === 'send' && s.peerState === 'connected') {
+    if (s?.role === 'send' && s.pairing.phase === 'connected') {
       sendMore(selection.items.slice());
       selection.items.length = 0;
       return;
     }
-    makeBtn.disabled = true;
-    await beginSend(selection.items.slice());
-    makeBtn.disabled = false;
+    beginSend(selection.items.slice());
+    update();
   };
   const timer = setInterval(() => update(), 1000);
   function update() {
-    const sc = state.scanned;
-    if (sc && sc.target === 'send') {
-      state.scanned = null;
-      replyErr.hidden = true;
-      void submitReply(sc.code).catch((e) => { replyErr.hidden = false; replyErr.textContent = errText(e); });
-    }
     clear(list);
     selection.items.forEach((it, i) => list.append(fileRow(it.path.join('/'), it.file.size, it.file.type, h('button', { class: 'btn small ghost icon-btn', 'aria-label': `Remove ${it.path.join('/')}`, onclick: () => { selection.items.splice(i, 1); update(); } }, icon('x', 18)))));
     list.hidden = !selection.items.length;
@@ -111,55 +100,85 @@ export function sendScreen(): Screen {
     clearBtn.hidden = !selection.items.length;
     total.textContent = `${selection.items.length} item${selection.items.length === 1 ? '' : 's'}, ${formatBytes(selectionTotal())}`;
     const s = state.session?.role === 'send' ? state.session : null;
-    const connected = s?.peerState === 'connected';
-    const waiting = s && !connected && s.peerState !== 'failed' && s.peerState !== 'closed';
-    makeBtn.textContent = connected ? 'Send to this device' : 'Create connection';
-    makeBtn.disabled = !selection.items.length || (!!waiting && !connected);
+    const sp = s?.pairing as SenderPairing | undefined;
+    const phase = sp?.phase;
+    const connected = phase === 'connected';
+    makeBtn.textContent = connected ? 'Send to this device' : 'Create QR code';
+    makeBtn.disabled = !selection.items.length || (!!phase && SENDER_BUSY.includes(phase));
     conn.hidden = !s;
     xfer.hidden = !s || !s.progress;
-    verifyBox.hidden = !connected;
-    (verifyBox.querySelector('#verify-send') as HTMLElement).textContent = s?.peer.verification ?? '';
-    if (s) {
-      stepsEl.hidden = connected === true || s.peerState === 'failed';
-      (stepsEl.querySelector('#step-reply') as HTMLElement).classList.toggle('todo', !s.myCode);
-      void code.set(s.myCode, s.codeCreatedAt);
-      const txt = s.peerState === 'failed' ? s.error : s.peerState === 'connecting' ? `Connecting to ${s.peer.peerName}…` : s.peerState === 'connected' ? `Connected to ${s.peer.peerName}` : s.peerState === 'gathering' || s.peerState === 'new' ? 'Preparing your code…' : 'Waiting for the receiver’s reply.';
+    if (s && sp) {
+      qrStep.hidden = !(phase === 'creating' || phase === 'waiting');
+      void code.set(phase === 'waiting' ? sp.link : '', sp.remainingMs());
+      const name = sp.peerName || 'the receiver';
+      const via = connected && sp.connectionPath === 'relay' ? ' through a relay server (still end-to-end encrypted)' : '';
+      const txt =
+        phase === 'creating' ? 'Creating a secure connection…' :
+        phase === 'waiting' ? 'Waiting for the receiver to scan this QR code.' :
+        phase === 'joined' ? 'The receiver scanned the code. Waiting for them to accept…' :
+        phase === 'accepted' || phase === 'connecting' ? `${name} accepted. Connecting…` :
+        phase === 'connected' ? `Connected to ${name}${via}.` :
+        phase === 'rejected' || phase === 'failed' ? sp.error : 'Disconnected.';
+      const bad = phase === 'failed' || phase === 'rejected';
       connStatus.textContent = txt;
-      w.set(s.peerState === 'failed' ? 'bad' : s.peerState === 'connected' ? 'linked' : 'idle', 0, s.peer.peerName, txt);
-      restartBtn.textContent = s.peerState === 'connected' ? 'Disconnect' : 'Start over';
-      if (s.peerState === 'failed') connStatus.className = 'notice bad';
-      else connStatus.className = 'label';
+      connStatus.className = bad ? 'notice bad' : 'label';
+      w.set(bad ? 'bad' : connected ? 'linked' : 'idle', 0, name, txt);
+      restartBtn.textContent = connected ? 'Disconnect' : bad ? 'Try again' : 'Cancel';
     }
     tv.update(s);
   }
-  const el = page('Send files', 'Choose what to send, then pair with the other device. Nothing leaves your device until the receiver accepts.', filesSection, conn, xfer);
+  const el = page('Send files', 'Choose what to send, then show one QR code. Nothing leaves your device until the receiver accepts.', filesSection, conn, xfer);
   update();
   return { el, update, destroy: () => { clearInterval(timer); tv.destroy(); } };
 }
 
 /* --------------------------------------------------------------- receive */
 export function receiveScreen(): Screen {
-  const err = h('div', { class: 'notice bad', role: 'alert', hidden: true });
-  const scanBtn = h('a', { class: 'btn primary', href: '#/scan/receive' }, icon('scan'), 'Scan sender QR');
-  const step1 = h('div', { class: 'panel stack' }, h('h2', null, 'Scan the sender’s QR code'), h('p', { class: 'muted' }, 'On the sender’s device, open Send, choose files, and show the QR code. Scan it with this device’s camera.'), err, scanBtn);
+  const err = h('div', { class: 'notice bad', role: 'alert', hidden: true, id: 'recv-error' });
+  const scanBtn = h('a', { class: 'btn primary', href: '#/scan', id: 'scan-btn' }, icon('scan'), 'Scan sender QR');
+  const step1 = h('div', { class: 'panel stack' }, h('h2', null, 'Scan the sender’s QR code'), h('p', { class: 'muted' }, 'On the sender’s device, open Send, choose files and show the QR code. Scan it once with this device’s camera. You will then see what is being sent and can accept or reject it.'), err, scanBtn);
 
-  const code = codePanel();
-  const w = wire();
-  const status = h('p', { class: 'label', role: 'status' });
-  const restartBtn = h('button', { class: 'btn ghost', onclick: () => { endSession(); update(); } }, 'Start over');
-  const step2 = h('div', { class: 'panel stack' }, h('div', { class: 'row spread' }, h('h2', null, 'Give this reply to the sender'), restartBtn), w.el, status, h('p', { class: 'muted' }, 'Show this QR to the sender’s camera. Keep this page open.'), code.el);
+  const joining = h('div', { class: 'panel stack', hidden: true, id: 'recv-joining' }, h('h2', null, 'Checking the transfer…'), h('p', { class: 'muted' }, 'Getting the details from the sender.'));
 
-  const verify = h('div', { class: 'verify' });
-  const reqFrom = h('p', { class: 'label' });
-  const reqList = h('ul', { class: 'files' });
+  // Approval screen (shown before anything is transferred)
+  const reqFrom = h('p', { class: 'label', id: 'review-from' });
+  const reqList = h('ul', { class: 'files', id: 'review-files' });
+  const reqMore = h('p', { class: 'muted small', hidden: true });
   const reqWarn = h('div', { class: 'notice warn', hidden: true });
   const reqStore = h('p', { class: 'muted small' });
-  const acceptBtn = h('button', { class: 'btn primary' }, icon('check'), 'Accept and choose where to save');
-  const declineBtn = h('button', { class: 'btn danger', onclick: () => declineIncoming() }, icon('x'), 'Decline');
-  const request = h('div', { class: 'panel stack' }, h('h2', null, 'Incoming files'), reqFrom, reqWarn, reqList, reqStore,
-    h('div', { class: 'panel flat' }, h('p', { class: 'muted small' }, 'Verification code. It should match the code on the sender’s screen. If it does not, decline.'), verify),
-    h('div', { class: 'row' }, acceptBtn, declineBtn));
+  const reqExpiry = h('p', { class: 'muted small', id: 'review-expiry' });
+  const acceptBtn = h('button', { class: 'btn primary', id: 'accept-btn' }, icon('check'), 'Accept');
+  const rejectBtn = h('button', { class: 'btn danger', id: 'reject-btn', onclick: () => declineTransfer() }, icon('x'), 'Reject');
+  const review = h('div', { class: 'panel stack', hidden: true, id: 'recv-review' }, h('h2', null, 'Incoming files'), reqFrom, reqWarn, reqList, reqMore, reqStore, reqExpiry, h('div', { class: 'row' }, acceptBtn, rejectBtn));
+
   acceptBtn.onclick = async () => {
+    const s = state.session;
+    const rp = s?.role === 'receive' ? (s.pairing as ReceiverPairing) : null;
+    const man = rp?.manifest;
+    if (!s || !man || rp?.phase !== 'review') return;
+    let sink: Sink;
+    const memSink = () => new MemorySink(memLimit(), (f) => { s.saved = [...s.saved, f]; update(); });
+    try {
+      if (man.count === 1 && supportsSaveFilePicker()) sink = await createFileSink(man.files[0].path[man.files[0].path.length - 1]);
+      else if (man.count > 1 && supportsDirectoryPicker()) sink = await createDirectorySink();
+      else sink = memSink();
+    } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') { toast('Choose a save location to accept, or reject.', 'info'); return; }
+      sink = memSink();
+    }
+    acceptTransfer(sink);
+    update();
+  };
+
+  // Later transfers on an already-open connection still ask first
+  const reqList2 = h('ul', { class: 'files' });
+  const reqFrom2 = h('p', { class: 'label' });
+  const reqWarn2 = h('div', { class: 'notice warn', hidden: true });
+  const reqStore2 = h('p', { class: 'muted small' });
+  const acceptBtn2 = h('button', { class: 'btn primary' }, icon('check'), 'Accept and choose where to save');
+  const declineBtn2 = h('button', { class: 'btn danger', onclick: () => declineIncoming() }, icon('x'), 'Decline');
+  const request = h('div', { class: 'panel stack', hidden: true }, h('h2', null, 'More files incoming'), reqFrom2, reqWarn2, reqList2, reqStore2, h('div', { class: 'row' }, acceptBtn2, declineBtn2));
+  acceptBtn2.onclick = async () => {
     const s = state.session;
     const o = s?.incoming;
     if (!s || !o) return;
@@ -174,51 +193,74 @@ export function receiveScreen(): Screen {
     }
     acceptIncoming(sink);
   };
+
+  const w = wire();
+  const status = h('p', { class: 'label', role: 'status', id: 'recv-status' });
+  const connecting = h('div', { class: 'panel stack', hidden: true }, h('div', { class: 'row spread' }, h('h2', null, 'Connecting'), h('button', { class: 'btn ghost', onclick: () => { endSession(); update(); } }, 'Cancel')), w.el, status);
   const tv = transferView();
   const xfer = h('div', { class: 'panel stack' }, h('h2', null, 'Transfer'), tv.el);
-  const waiting = h('div', { class: 'panel stack' }, h('h2', null, 'Connected'), h('p', null, 'Waiting for the sender to choose files…'), h('div', { class: 'verify', id: 'verify-wait' }), h('p', { class: 'muted small' }, 'Verification code. Compare it with the sender’s screen.'));
 
   const timer = setInterval(() => update(), 1000);
   function update() {
-    const sc = state.scanned;
-    if (sc && sc.target === 'receive') {
-      state.scanned = null;
-      err.hidden = true;
-      void beginReceive(sc.code).catch((e) => { err.hidden = false; err.textContent = errText(e); update(); });
+    if (state.pendingJoin) {
+      const j = state.pendingJoin;
+      state.pendingJoin = null;
+      beginJoin(j);
     }
     const s = state.session?.role === 'receive' ? state.session : null;
-    const connected = s?.peerState === 'connected';
-    step1.hidden = !!s && s.peerState !== 'failed';
-    step2.hidden = !s || connected === true;
-    request.hidden = !(connected && s?.incoming && s.progress?.state === 'awaiting-approval');
-    waiting.hidden = !(connected && !s?.incoming && (!s?.progress || s.progress.state === 'awaiting-approval'));
+    const rp = s?.pairing as ReceiverPairing | undefined;
+    const phase = rp?.phase;
+    const ended = !s || phase === 'failed' || phase === 'declined' || phase === 'closed';
+    step1.hidden = !ended;
+    err.hidden = !(s && (phase === 'failed' || phase === 'declined'));
+    err.textContent = phase === 'declined' ? 'You rejected the transfer. Nothing was received.' : (rp?.error ?? '');
+    joining.hidden = phase !== 'joining';
+    review.hidden = phase !== 'review';
+    const connected = phase === 'connected';
+    connecting.hidden = !(phase === 'accepted' || phase === 'connecting');
+    const approvalPending = !!s?.incoming && s.progress?.state === 'awaiting-approval' && !s.approval;
+    request.hidden = !(connected && approvalPending);
     xfer.hidden = !(connected && s?.progress && s.incoming && s.progress.state !== 'awaiting-approval');
-    if (s) {
-      void code.set(s.myCode, s.codeCreatedAt);
-      const txt = s.peerState === 'failed' ? s.error : `Connecting to ${s.peer.peerName}. Waiting for the connection to complete.`;
+
+    const man = rp?.manifest;
+    if (rp && man && phase === 'review') {
+      reqFrom.textContent = `${man.senderName} wants to send you ${man.count} item${man.count === 1 ? '' : 's'} (${formatBytes(man.total)}).`;
+      clear(reqList);
+      man.files.forEach((f) => reqList.append(fileRow(f.path.join('/'), f.size, f.type)));
+      reqMore.hidden = !man.truncated;
+      reqMore.textContent = man.truncated ? `…and ${man.count - man.files.length} more item${man.count - man.files.length === 1 ? '' : 's'} not listed here.` : '';
+      const exe = man.files.filter((f) => isPotentiallyExecutable(f.path[f.path.length - 1])).length;
+      reqWarn.hidden = !exe;
+      reqWarn.textContent = exe ? `${exe} item${exe === 1 ? ' is a' : 's are'} program file${exe === 1 ? '' : 's'}. FlashDrop never opens received files. Only open them if you trust the sender.` : '';
+      const direct = man.count === 1 ? supportsSaveFilePicker() : supportsDirectoryPicker();
+      const tooBig = !direct && man.total > memLimit();
+      reqStore.textContent = direct ? 'You will choose where to save. Files stream to disk.' : `This browser holds files in memory (up to ${formatBytes(memLimit())}), then you save them.`;
+      acceptBtn.disabled = tooBig;
+      if (tooBig) { reqWarn.hidden = false; reqWarn.textContent = `This transfer is bigger than this browser can hold (${formatBytes(memLimit())}). Use Chrome or Edge on a computer to receive it straight to disk, or ask the sender to send fewer files at a time.`; }
+      const left = rp.remainingMs();
+      reqExpiry.textContent = left > 0 ? `This request expires in ${formatDuration(left / 1000)}. Nothing is transferred until you accept.` : 'This request has expired.';
+    }
+    if (s && rp && (phase === 'accepted' || phase === 'connecting')) {
+      const txt = `Connecting to ${rp.senderName || 'the sender'}…`;
       status.textContent = txt;
-      status.className = s.peerState === 'failed' ? 'notice bad' : 'label';
-      w.set(s.peerState === 'failed' ? 'bad' : 'idle', 0, s.peer.peerName, txt);
-      verify.textContent = s.peer.verification;
-      (waiting.querySelector('#verify-wait') as HTMLElement).textContent = s.peer.verification;
-      const o = s.incoming;
-      if (o) {
-        reqFrom.textContent = `${s.peer.peerName} wants to send ${o.files.length} item${o.files.length === 1 ? '' : 's'} (${formatBytes(o.total)}).`;
-        clear(reqList);
-        o.files.slice(0, 200).forEach((f) => reqList.append(fileRow(f.path.join('/'), f.size, f.type)));
-        const exe = o.files.filter((f) => isPotentiallyExecutable(f.name)).length;
-        reqWarn.hidden = !exe;
-        reqWarn.textContent = exe ? `${exe} item${exe === 1 ? ' is a' : 's are'} program file${exe === 1 ? '' : 's'}. FlashDrop never opens received files. Only open them if you trust the sender.` : '';
-        const direct = o.files.length === 1 ? supportsSaveFilePicker() : supportsDirectoryPicker();
-        const tooBig = !direct && o.total > memLimit();
-        reqStore.textContent = direct ? 'You will choose where to save. Files stream to disk.' : `This browser holds files in memory (up to ${formatBytes(memLimit())}), then you save them.`;
-        acceptBtn.disabled = tooBig;
-        if (tooBig) { reqWarn.hidden = false; reqWarn.textContent = `This transfer is bigger than this browser can hold (${formatBytes(memLimit())}). Use Chrome or Edge on a computer to receive it straight to disk, or ask the sender to send fewer files at a time.`; }
-      }
+      w.set('idle', 0, rp.senderName, txt);
+    }
+    const o = s?.incoming;
+    if (s && o && approvalPending) {
+      reqFrom2.textContent = `${peerLabel(s)} wants to send ${o.files.length} item${o.files.length === 1 ? '' : 's'} (${formatBytes(o.total)}).`;
+      clear(reqList2);
+      o.files.slice(0, 200).forEach((f) => reqList2.append(fileRow(f.path.join('/'), f.size, f.type)));
+      const exe = o.files.filter((f) => isPotentiallyExecutable(f.name)).length;
+      reqWarn2.hidden = !exe;
+      reqWarn2.textContent = exe ? `${exe} program file${exe === 1 ? '' : 's'}. Only open them if you trust the sender.` : '';
+      const direct = o.files.length === 1 ? supportsSaveFilePicker() : supportsDirectoryPicker();
+      const tooBig = !direct && o.total > memLimit();
+      reqStore2.textContent = direct ? 'You will choose where to save.' : `This browser holds files in memory (up to ${formatBytes(memLimit())}).`;
+      acceptBtn2.disabled = tooBig;
     }
     tv.update(s);
   }
-  const el = page('Receive files', 'Scan the sender’s QR code, check the verification code, and approve what arrives.', step1, step2, waiting, request, xfer);
+  const el = page('Receive files', 'Scan the sender’s QR code once, check what is being sent, and press Accept.', step1, joining, review, connecting, request, xfer);
   update();
   return { el, update, destroy: () => { clearInterval(timer); tv.destroy(); } };
 }
@@ -226,40 +268,49 @@ export function receiveScreen(): Screen {
 /* ------------------------------------------------------------------ pair */
 export function pairScreen(): Screen {
   const status = h('div', { class: 'panel stack' });
-  const stun = h('p', { class: 'muted' });
+  const net = h('p', { class: 'muted' });
   const update = () => {
     clear(status);
     const s = state.session;
+    const ph = s?.pairing.phase;
+    const name = s ? peerLabel(s) : '';
     status.append(h('h2', null, 'Current connection'));
-    status.append(s ? h('p', null, `${s.role === 'send' ? 'Sending' : 'Receiving'}: ${s.peerState === 'connected' ? `connected to ${s.peer.peerName}` : s.peerState === 'failed' ? `failed. ${s.error}` : 'waiting to connect'}.`) : h('p', { class: 'muted' }, 'No connection yet. Start with Send or Receive.'));
+    status.append(s ? h('p', null, `${s.role === 'send' ? 'Sending' : 'Receiving'}: ${ph === 'connected' ? `connected to ${name}` : ph === 'failed' ? `failed. ${s.pairing.error}` : 'waiting to connect'}.`) : h('p', { class: 'muted' }, 'No connection yet. Start with Send or Receive.'));
     if (s) status.append(h('div', { class: 'row' }, h('a', { class: 'btn', href: s.role === 'send' ? '#/send' : '#/receive' }, 'Open'), h('button', { class: 'btn danger', onclick: () => endSession() }, 'Disconnect')));
-    stun.textContent = state.settings.useStun ? 'Public STUN servers are on: devices on different networks can often connect, and the STUN provider sees your IP address.' : 'Public STUN is off: both devices must be on the same Wi-Fi, hotspot or LAN. No third party is contacted.';
+    net.textContent = state.settings.useStun ? 'Public STUN servers are on, so devices on different networks can usually find each other. The STUN provider sees your IP address, never your files.' : 'Public STUN is off: both devices must be on the same Wi-Fi or local network.';
   };
-  const el = page('Pair devices', 'Pair devices by scanning QR codes. No manual codes or server are involved.',
+  const el = page('How pairing works', 'One QR code, scanned once. No codes to type and no second scan.',
     h('ol', { class: 'steps' },
-      h('li', null, h('div', null, h('h3', null, 'Sender shows a QR'), h('p', { class: 'muted' }, 'On Send, choose files and press Create connection.'))),
-      h('li', null, h('div', null, h('h3', null, 'Receiver scans it'), h('p', { class: 'muted' }, 'On Receive, scan the sender’s QR code. The receiver then shows a reply QR.'))),
-      h('li', null, h('div', null, h('h3', null, 'Sender scans the reply'), h('p', { class: 'muted' }, 'Scan the receiver’s reply QR on the sender’s device. The devices connect directly.'))),
-      h('li', null, h('div', null, h('h3', null, 'Compare the verification code'), h('p', { class: 'muted' }, 'Both screens show the same six digits. If they differ, someone altered a code: decline and start again.'))),
-      h('li', null, h('div', null, h('h3', null, 'Receiver approves'), h('p', { class: 'muted' }, 'Files are only saved after the receiver accepts. Codes expire after 10 minutes.')))),
+      h('li', null, h('div', null, h('h3', null, 'Sender shows one QR code'), h('p', { class: 'muted' }, 'On Send, choose files and press Create QR code.'))),
+      h('li', null, h('div', null, h('h3', null, 'Receiver scans it once'), h('p', { class: 'muted' }, 'On Receive, scan that code. The receiver sees the file names and sizes. Nothing is transferred yet.'))),
+      h('li', null, h('div', null, h('h3', null, 'Receiver presses Accept'), h('p', { class: 'muted' }, 'The devices then finish connecting by themselves, through a small connection service that only passes connection details. It never sees your files.'))),
+      h('li', null, h('div', null, h('h3', null, 'Files go device to device'), h('p', { class: 'muted' }, 'Each file is checked against a SHA-256 fingerprint. The QR code is valid for a few minutes and works once.')))),
     h('div', { class: 'row' }, h('a', { class: 'btn primary', href: '#/send' }, icon('send'), 'Send'), h('a', { class: 'btn', href: '#/receive' }, icon('receive'), 'Receive')),
-    status, stun);
+    status, net);
   update();
   return { el, update };
 }
 
 /* ------------------------------------------------------------------ scan */
-export function scanScreen(target: 'send' | 'receive'): Screen {
+export function scanScreen(): Screen {
   const video = h('video', { muted: true, playsinline: true, 'aria-label': 'Camera preview' });
-  const msg = h('p', { class: 'label', role: 'status' }, 'Starting the camera…');
-  const bad = h('div', { class: 'notice bad', role: 'alert', hidden: true });
+  const msg = h('p', { class: 'label', role: 'status', id: 'scan-status' }, 'Starting the camera…');
+  const bad = h('div', { class: 'notice bad', role: 'alert', hidden: true, id: 'scan-error' });
   let sc: Scanner | null = null;
+  let done = false;
   void startScanner(video, (text) => {
-    if (!text.startsWith('FD1.')) { bad.hidden = false; bad.textContent = 'That QR code is not a FlashDrop code.'; return; }
-    state.scanned = { target, code: text };
-    go(`/${target}`);
-  }, (m) => { bad.hidden = false; bad.textContent = m; msg.textContent = 'Camera unavailable.'; }).then((s) => { sc = s; if (!bad.hidden) return; msg.textContent = target === 'send' ? 'Point the camera at the receiver’s reply QR code.' : 'Point the camera at the sender’s QR code.'; });
-  const el = page('Scan QR code', null, h('div', { class: 'stack' }, h('div', { class: 'scanner' }, video), msg, bad, h('a', { class: 'btn', href: `#/${target}` }, 'Back')));
+    if (done) return;
+    try {
+      const join = parseJoinLink(text); // validates origin, format and every field of the QR code
+      done = true;
+      state.pendingJoin = join;
+      go('/receive');
+    } catch (e) {
+      bad.hidden = false;
+      bad.textContent = e instanceof Error ? e.message : 'That is not a FlashDrop QR code.';
+    }
+  }, (m) => { bad.hidden = false; bad.textContent = m; msg.textContent = 'Camera unavailable.'; }).then((s) => { sc = s; if (!bad.hidden) return; msg.textContent = 'Point the camera at the sender’s QR code.'; });
+  const el = page('Scan QR code', null, h('div', { class: 'stack' }, h('div', { class: 'scanner' }, video), msg, bad, h('a', { class: 'btn', href: '#/receive' }, 'Back')));
   return { el, destroy: () => sc?.stop() };
 }
 
@@ -365,22 +416,22 @@ export function privacyScreen(): Screen {
     h('div', { class: 'panel stack' },
       h('h2', null, 'Your files'), p('Files go directly from one device to the other. They are never uploaded to FlashDrop or any cloud storage, and no server holds a copy.'),
       h('h2', null, 'What is stored on your device'), p('A device name, your settings, and optionally a history of file names, sizes and times. File contents are never stored by FlashDrop. You can delete history at any time.'),
-      h('h2', null, 'Network contact'), p('The app loads from GitHub Pages. After that, pairing uses QR codes scanned between devices. If you enable public STUN in Settings, your browser contacts Google and Cloudflare STUN servers to learn its public address. They do not receive your files.'),
+      h('h2', null, 'Network contact'), p('The app loads from GitHub Pages. To connect two devices it contacts FlashDrop’s connection service (a Cloudflare Worker), which relays only the file names and sizes you are asked to approve, plus connection details such as network addresses. It sees your IP address like any web service, keeps nothing after the session ends, and never receives file contents. If public STUN is enabled in Settings, your browser also contacts Google and Cloudflare STUN servers to learn its public address. If the operator has enabled a relay (TURN) and a direct route is blocked, encrypted traffic passes through Cloudflare’s relay, which cannot read it and does not store it.'),
       h('h2', null, 'No tracking'), p('No accounts, advertising, analytics or telemetry. Nothing is sent to AI services.'),
-      h('h2', null, 'Security model'), p('The connection is encrypted by WebRTC (DTLS). The pairing QR codes contain each device’s encryption fingerprint, and the verification code lets you confirm both sides saw the same ones. A hash check detects corruption in transit. FlashDrop has not been independently audited, and it does not add its own encryption layer on top of WebRTC.'))) };
+      h('h2', null, 'Security model'), p('The connection is encrypted by WebRTC (DTLS). The QR code carries a one-time secret and the sender’s encryption fingerprint, so the receiver only connects to the device that showed the code, even if the connection service were tampered with. A QR code works once and expires after a few minutes. Nothing is transferred until the receiver accepts, and a SHA-256 check detects corruption. FlashDrop has not been independently audited and does not add its own encryption on top of WebRTC.'))) };
 }
 
 export function helpScreen(): Screen {
   const q = (t: string, a: string) => h('details', { class: 'faq' }, h('summary', null, t), h('p', null, a));
   return { el: page('Help', 'Common problems and what to try.',
     h('div', null,
-      q('The devices will not connect', 'Put both devices on the same Wi-Fi or connect one to the other’s hotspot. Public STUN is enabled by default. If they still cannot connect, put both devices on the same Wi-Fi or hotspot. Some restrictive networks require a TURN relay, which this free static deployment does not provide. Some networks (many mobile carriers, schools and offices) block direct connections, and without a relay server FlashDrop cannot get around that.'),
-      q('My QR code expired or will not scan', 'QR codes last 10 minutes. Start over to create a fresh QR code. Increase screen brightness, enlarge the QR, and hold the camera steady.'),
-      q('The QR code will not scan', 'Enlarge the QR code, raise screen brightness, clean the camera lens, and hold the camera steady. Make sure the browser has camera permission.'),
-      q('The camera does not start', 'Allow camera access for this site in your browser settings. QR-only pairing requires a working camera and a secure page (https).'),
+      q('The devices will not connect', 'FlashDrop first tries a direct connection. Some networks block that (many mobile carriers, schools and offices). If the operator has set up a relay it is used automatically; otherwise you will see a message that the networks cannot reach each other. In that case put both devices on the same Wi-Fi and try again.'),
+      q('My QR code expired or will not scan', 'QR codes work for a few minutes and only once. Choose Start over to create a fresh one. Raise screen brightness, enlarge the QR, and hold the camera steady.'),
+      q('Is it safe to scan with my normal camera app?', 'Yes. The QR code is a link to this app. Your phone opens FlashDrop, which shows the files and waits for you to accept.'),
+      q('The camera does not start', 'Allow camera access for this site in your browser settings. Scanning needs a working camera and a secure (https) page.'),
       q('Large files fail on my phone', 'Safari and most mobile browsers cannot stream to disk, so the received file is held in memory. FlashDrop refuses transfers larger than that limit. Receive big files with Chrome or Edge on a computer.'),
-      q('Can I resume after a dropped connection?', 'No. A partial transfer cannot resume. Pair again and resend the files.'),
-      q('Does it work offline?', 'After the first visit the app opens without internet. Sending between two devices on the same Wi-Fi works without internet access only when STUN is turned off on both devices.'),
+      q('Can I resume after a dropped connection?', 'No. A partial transfer cannot resume. Create a new QR code and resend the files.'),
+      q('Does it work offline?', 'The app opens offline after the first visit, but connecting two devices needs the internet for a moment to pass connection details.'),
       q('Folders', 'Choosing or dropping a folder depends on the browser and was only tested in Chromium (Chrome, Edge). When receiving, Chrome and Edge on computers recreate the folders; other browsers save files flat with the folder name in the file name.'))) };
 }
 

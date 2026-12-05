@@ -1,4 +1,5 @@
 import type { Plugin } from 'vite';
+import { loadEnv } from 'vite';
 import { defineConfig } from 'vitest/config';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -34,10 +35,29 @@ self.addEventListener('fetch',e=>{
   };
 }
 
-export default defineConfig({
+/**
+ * The page's Content-Security-Policy only allows connections to itself. Add exactly the configured signaling origin
+ * (http(s) for session creation, ws(s) for the relay socket) so the app can reach it, and nothing else.
+ */
+function signalingCsp(raw: string | undefined): Plugin {
+  let extra = '';
+  try {
+    const u = new URL((raw ?? '').trim());
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+    if (u.protocol === 'https:' || (u.protocol === 'http:' && local)) extra = ` ${u.origin} ${u.origin.replace(/^http/, 'ws')}`;
+  } catch {
+    /* not configured: the app shows a clear message instead */
+  }
+  return {
+    name: 'flashdrop-signaling-csp',
+    transformIndexHtml: (html) => html.replace("connect-src 'self'", `connect-src 'self'${extra}`),
+  };
+}
+
+export default defineConfig(({ mode }) => ({
   base: '/FlashDrop/',
   define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   build: { target: 'es2022', assetsInlineLimit: 0, sourcemap: false },
-  plugins: [serviceWorker()],
+  plugins: [serviceWorker(), signalingCsp(loadEnv(mode, process.cwd(), 'VITE_').VITE_SIGNALING_URL ?? process.env.VITE_SIGNALING_URL)],
   test: { include: ['tests/unit/**/*.test.ts'], environment: 'node' },
-});
+}));

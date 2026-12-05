@@ -1,24 +1,31 @@
 # Security
 
-## Model
-- **Transport:** WebRTC DataChannels run over DTLS, so bytes between the two browsers are encrypted in transit. This is WebRTC's built-in transport security; FlashDrop adds **no extra application-layer encryption**.
-- **Authentication:** There is no server or account. Each connection code embeds the device's DTLS fingerprint. If an attacker could alter codes while you pass them (for example a compromised chat), they could sit in the middle. Both screens show a **verification code** derived from both fingerprints. If the codes match, the fingerprints were not swapped. Compare it (read aloud) before accepting sensitive files.
-- **Consent:** nothing is written until the receiver accepts. Offers over the receiver's size limit are refused automatically.
-- **Integrity:** SHA-256 per file is computed while sending and verified on receipt, and partial or mismatched files are discarded. The hash travels over the same channel, so it detects corruption, not a malicious peer.
+FlashDrop has **not** been independently audited. This document states what is designed and what is tested.
 
-## Hardening implemented
-- Strict validation of every control message (types, ranges, sums, file counts, sizes); garbage is ignored; binary data before approval or beyond announced size fails the transfer.
-- Filename/path sanitising: separators, `..`, absolute paths, Windows reserved names, trailing dots, control and bidi-override characters, length limits; duplicates get ` (n)` suffixes; directory saves never overwrite existing files.
-- Codes: size limits, decompression-size limit (bomb protection), 10-minute expiry, wrong-direction detection.
-- No `innerHTML`; strict Content-Security-Policy (`script-src 'self'`, no inline scripts, `object-src 'none'`).
-- Received files are never opened or executed. Program-type files get a warning.
-- No telemetry; no logging of file names or contents.
-- `npm audit` is part of CI; CodeQL and Dependabot are configured.
+## Threat model
 
-## Limits and non-claims
-- Not independently audited. Do not rely on it as the sole protection for highly sensitive data.
-- A malicious sender can still offer large or numerous files within the limits; you can decline.
-- Pairing QR codes reveal your device name and network candidate addresses (private LAN addresses, or public address if STUN is enabled) to whoever scans the QR code.
-- Memory-mode receivers hold files in RAM until saved.
+| Threat | Mitigation | Verified by |
+|---|---|---|
+| Someone guesses a session | 256-bit session id; ids not issued by the namespace are rejected before reaching a Durable Object; 128-bit tokens; only hashes stored; constant-time compare | Worker integration tests |
+| QR code replay / second device | Join token is single use; second device gets `already-used`; session deleted on end | Worker + e2e tests |
+| Unauthenticated access | First message must be `auth`; otherwise the socket is closed (4003) | Worker tests |
+| Signaling message injection | Strict schema per type; direction enforced per role; unknown fields dropped; control/bidi characters stripped; 64 KiB frame cap; 400 messages per socket; candidate grammar | Worker + unit tests |
+| Malicious or compromised signaling server swapping the sender's offer | QR carries the sender's DTLS fingerprint; receiver rejects any offer that differs | Unit test (forged fingerprint) |
+| Receiver sent files it did not approve | Nothing starts before Accept; the data-channel announcement must equal the approved manifest | Unit + e2e tests |
+| Hostile QR content | Link must be exactly this app's origin and path with the exact field format | Unit + e2e tests |
+| Path tricks in file names | Names sanitised on receipt (existing `sanitize.ts`) | Unit tests |
+| Corruption / truncation | SHA-256 per file; sender shows "delivered" only after receiver confirms | Unit + e2e tests |
+| Abuse of the free service | Origin allow-list, per-network and daily caps | Worker tests |
+| Secrets in the browser | Only `VITE_SIGNALING_URL` (public) is configured in the frontend. The Cloudflare TURN token lives only as a Worker secret; browsers receive temporary credentials | e2e test checks the token never appears in signaling frames |
+| Third-party scripts / tracking | None. CSP limits connections to the app itself plus the one configured signaling origin | Build check in CI |
 
-Report vulnerabilities privately via GitHub Security Advisories on the repository.
+## Not protected / limitations
+
+- The signaling operator (you) can see file names, sizes and IP addresses of the two devices, and can deny service. It cannot read or alter file contents or impersonate the sender.
+- Someone who photographs or watches your QR code before the receiver scans it can scan it first. The QR works once and expires in 5 minutes; the real receiver would then see "already scanned". Show it only to the person you intend.
+- The `ALLOWED_ORIGINS` check stops other *websites* from using your Worker through browsers; it does not stop non-browser clients.
+- No resume after interruption. No audit. Browser and OS security apply.
+
+## Reporting
+
+Open a private security advisory on the GitHub repository.

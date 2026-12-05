@@ -1,11 +1,15 @@
 node_modules/
 dist/
+dist-e2e/
 coverage/
 playwright-report/
 test-results/
 *.log
 .env
-.env.*
+.env.local
+.env.*.local
+.dev.vars
+.wrangler/
 *.zip
 .DS_Store
 *.whl

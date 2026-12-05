@@ -3,8 +3,7 @@ import { drawQr } from './qr';
 import { formatBytes, formatDuration, formatSpeed } from '../core/format';
 import { isPotentiallyExecutable } from '../core/sanitize';
 import type { SendItem, Progress, TransferState } from '../core/transfer';
-import { CODE_TTL_MS } from '../core/signaling';
-import { notify, type Session } from '../app/session';
+import { notify, peerLabel, type Session } from '../app/session';
 
 export interface Screen {
   el: HTMLElement;
@@ -101,7 +100,7 @@ export function fileRow(name: string, size: number, type: string, right?: Node |
 export function codePanel() {
   const canvas = h('canvas', { width: 320, height: 320, 'aria-label': 'Scan this QR code to pair devices' });
   const qrBox = h('div', { class: 'qr', hidden: true }, canvas);
-  const qrNote = h('p', { class: 'muted small', hidden: true }, 'This connection is too large for a QR code. Start a new connection and try again.');
+  const qrNote = h('p', { class: 'muted small', hidden: true }, 'Could not draw the QR code. Start over and try again.');
   const expiry = h('p', { class: 'muted small' });
   const dlg = h('dialog', { 'aria-label': 'Large QR code' });
   const bigCanvas = h('canvas');
@@ -111,9 +110,9 @@ export function codePanel() {
   let drawn = '';
   return {
     el,
-    async set(code: string, createdAt: number) {
+    /** `remainingMs` comes from the signaling server's own clock, so device clock differences do not matter. */
+    async set(code: string, remainingMs: number) {
       if (!code) {
-        // The code is still being prepared (ICE gathering). Show no blank QR box and no false "expired" message.
         drawn = '';
         qrBox.hidden = true;
         bigBtn.hidden = true;
@@ -128,8 +127,7 @@ export function codePanel() {
         bigBtn.hidden = !ok;
         qrNote.hidden = ok || !code;
       }
-      const left = createdAt + CODE_TTL_MS - Date.now();
-      expiry.textContent = left > 0 ? `This QR code works for another ${formatDuration(left / 1000)}.` : 'This QR code has expired. Start over to make a new one.';
+      expiry.textContent = remainingMs > 0 ? `This QR code works for another ${formatDuration(remainingMs / 1000)} and can be scanned once.` : 'This QR code has expired. Start over to make a new one.';
     },
   };
 }
@@ -176,7 +174,7 @@ export function transferView() {
       if (!s || !p) return;
       const pct = p.total ? (p.bytes / p.total) * 100 : p.state === 'completed' ? 100 : 0;
       const final = ['completed', 'rejected', 'cancelled', 'failed'].includes(p.state);
-      const peer = s.peer.peerName || 'the other device';
+      const peer = peerLabel(s);
       const text =
         p.state === 'awaiting-approval' ? (s.role === 'send' ? `Waiting for ${peer} to accept…` : 'Waiting for your decision') :
         p.state === 'paused' ? (p.pausedByPeer ? `Paused by ${peer}` : 'Paused') :
@@ -185,7 +183,7 @@ export function transferView() {
         STATE_TEXT[p.state];
       status.textContent = text;
       const ws: WireStatus = p.state === 'completed' ? 'ok' : p.state === 'failed' || p.state === 'rejected' || p.state === 'cancelled' ? 'bad' : p.state === 'awaiting-approval' ? 'linked' : 'live';
-      w.set(ws, pct, s.peer.peerName, `${text}, ${Math.round(pct)} percent`);
+      w.set(ws, pct, peerLabel(s), `${text}, ${Math.round(pct)} percent`);
       (bar.firstElementChild as HTMLElement).style.width = `${pct}%`;
       bar.className = p.state === 'completed' ? 'bar ok' : final ? 'bar bad' : 'bar';
       bar.setAttribute('aria-valuenow', String(Math.round(pct)));

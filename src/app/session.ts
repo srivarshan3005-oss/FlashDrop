@@ -1,30 +1,34 @@
-import { Peer, type PeerState } from '../core/rtc';
 import type { Channel } from '../core/protocol';
 import { Receiver, Sender, type IncomingOffer, type Progress, type SendItem } from '../core/transfer';
 import type { ReceivedFile, Sink } from '../core/sink';
 import { addHistory, loadSettings, saveSettings, type HistoryEntry, type Settings } from '../core/store';
+import { signalingConfig } from '../core/config';
+import { matchesApproved, ReceiverPairing, SenderPairing, type ReceiverManifest } from '../core/pairing';
+import { WsSignaling } from '../core/signaling';
+import { appBaseUrl, type JoinInfo } from '../core/signal-link';
 
 export type Role = 'send' | 'receive';
 
 export interface Session {
   role: Role;
-  peer: Peer;
-  peerState: PeerState;
-  /** the code this device shows to the other person (offer for senders, reply for receivers) */
-  myCode: string;
-  codeCreatedAt: number;
+  /** the one-scan pairing: sender creates the QR, receiver joins it */
+  pairing: SenderPairing | ReceiverPairing;
   channel: Channel | null;
   items: SendItem[];
   sender: Sender | null;
   receiver: Receiver | null;
   incoming: IncomingOffer | null;
+  /** receiver: what the user approved on the Accept screen, consumed by the first data-channel announcement */
+  approval: { manifest: ReceiverManifest; sink: Sink } | null;
   progress: Progress | null;
   startedAt: number;
   saved: ReceivedFile[];
   savedNames: string[];
   recorded: boolean;
-  error: string;
 }
+
+export const peerLabel = (s: Session): string =>
+  (s.role === 'send' ? (s.pairing as SenderPairing).peerName : (s.pairing as ReceiverPairing).senderName) || 'the other device';
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
@@ -46,10 +50,10 @@ export function notify() {
 
 }
 
-export const state: { settings: Settings; session: Session | null; scanned: { target: Role; code: string } | null; lastItems: { name: string; size: number }[] } = {
+export const state: { settings: Settings; session: Session | null; pendingJoin: JoinInfo | null; lastItems: { name: string; size: number }[] } = {
   settings: loadSettings(),
   session: null,
-  scanned: null,
+  pendingJoin: null,
   lastItems: [],
 };
 
@@ -59,22 +63,22 @@ export function updateSettings(patch: Partial<Settings>) {
   notify();
 }
 
-function newPeer(): Peer {
-  return new Peer({ deviceName: state.settings.deviceName, useStun: state.settings.useStun });
+/** Test-only switch (e2e builds): force all traffic through the relay by adding ?relay=1 to the URL. */
+const relayOnly = () => import.meta.env.MODE === 'e2e' && new URLSearchParams(location.search).get('relay') === '1';
+
+function newSession(role: Role, pairing: SenderPairing | ReceiverPairing, items: SendItem[] = []): Session {
+  return { role, pairing, channel: null, items, sender: null, receiver: null, incoming: null, approval: null, progress: null, startedAt: 0, saved: [], savedNames: [], recorded: false };
 }
 
-function bindPeer(s: Session) {
-  s.peer.onState = (ps) => {
-    s.peerState = ps;
-    if (ps === 'failed') s.error = s.peer.failure;
-    if (ps === 'failed' || ps === 'closed') {
-      if (s.progress && !['completed', 'rejected', 'cancelled', 'failed'].includes(s.progress.state)) {
-        s.progress = { ...s.progress, state: 'failed', error: s.peer.failure || 'The connection closed.' };
-      }
+function bindPairing(s: Session) {
+  s.pairing.onChange = () => {
+    const p = s.progress;
+    if (s.pairing.phase === 'failed' && p && !['completed', 'rejected', 'cancelled', 'failed'].includes(p.state)) {
+      s.progress = { ...p, state: 'failed', error: s.pairing.error || 'The connection closed.' };
     }
     notify();
   };
-  s.peer.onChannel = (ch) => {
+  s.pairing.onConnected = (ch) => {
     s.channel = ch;
     if (s.role === 'receive') armReceiver(s);
     else if (s.items.length) startSending(s);
@@ -87,43 +91,37 @@ export function endSession() {
   if (!s) return;
   s.sender?.cancel();
   s.receiver?.cancel();
-  s.peer.close();
+  s.pairing.close();
   state.session = null;
   notify();
 }
 
 /* ------------------------------------------------------------------ sender */
 
-export async function beginSend(items: SendItem[]): Promise<Session> {
+/** Create the session and the single QR code. Returns immediately; progress is reported through the session. */
+export function beginSend(items: SendItem[]): Session {
   endSession();
-  const peer = newPeer();
-  const s: Session = { role: 'send', peer, peerState: 'new', myCode: '', codeCreatedAt: 0, channel: null, items, sender: null, receiver: null, incoming: null, progress: null, startedAt: 0, saved: [], savedNames: [], recorded: false, error: '' };
+  const pairing = new SenderPairing({
+    api: new WsSignaling(signalingConfig),
+    appBase: appBaseUrl(),
+    deviceName: state.settings.deviceName,
+    files: items.map((i) => ({ path: i.path, size: i.file.size, type: i.file.type })),
+    useStun: state.settings.useStun,
+    relayOnly: relayOnly(),
+  });
+  const s = newSession('send', pairing, items);
   state.session = s;
   state.lastItems = items.map((i) => ({ name: i.path.join('/'), size: i.file.size }));
-  bindPeer(s);
+  bindPairing(s);
   notify();
-  try {
-    s.myCode = await peer.createOffer();
-    s.codeCreatedAt = Date.now();
-  } catch (e) {
-    s.peerState = 'failed';
-    s.error = e instanceof Error ? e.message : 'Could not create a connection.';
-  }
-  notify();
+  void pairing.start();
   return s;
-}
-
-export async function submitReply(code: string): Promise<void> {
-  const s = state.session;
-  if (!s || s.role !== 'send') throw new Error('Start a connection first.');
-  await s.peer.applyAnswer(code);
-  notify();
 }
 
 /** Send a new batch over an already-open connection. */
 export function sendMore(items: SendItem[]) {
   const s = state.session;
-  if (!s || s.role !== 'send' || !s.channel || s.peerState !== 'connected') return;
+  if (!s || s.role !== 'send' || !s.channel || s.pairing.phase !== 'connected') return;
   s.items = items;
   state.lastItems = items.map((i) => ({ name: i.path.join('/'), size: i.file.size }));
   s.recorded = false;
@@ -143,28 +141,46 @@ function startSending(s: Session) {
   void sender.start().then(() => {
     s.progress = sender.snapshot();
     record(s, 'sent');
+    s.pairing.releaseSignaling();
     notify();
   });
 }
 
 /* ---------------------------------------------------------------- receiver */
 
-export async function beginReceive(code: string): Promise<Session> {
+/** The user scanned (or opened) a FlashDrop QR code. Join the session and fetch what is being offered. */
+export function beginJoin(join: JoinInfo): Session {
   endSession();
-  const peer = newPeer();
-  const s: Session = { role: 'receive', peer, peerState: 'new', myCode: '', codeCreatedAt: 0, channel: null, items: [], sender: null, receiver: null, incoming: null, progress: null, startedAt: 0, saved: [], savedNames: [], recorded: false, error: '' };
-  bindPeer(s);
-  try {
-    const { answer } = await peer.acceptOffer(code);
-    s.myCode = answer;
-    s.codeCreatedAt = Date.now();
-    state.session = s;
-    notify();
-    return s;
-  } catch (e) {
-    peer.close();
-    throw e;
-  }
+  const pairing = new ReceiverPairing({
+    api: new WsSignaling(signalingConfig),
+    join,
+    deviceName: state.settings.deviceName,
+    useStun: state.settings.useStun,
+    relayOnly: relayOnly(),
+  });
+  const s = newSession('receive', pairing);
+  state.session = s;
+  bindPairing(s);
+  notify();
+  void pairing.start();
+  return s;
+}
+
+/** The user pressed Accept. `sink` was chosen in the same click so browsers allow the save dialog. */
+export function acceptTransfer(sink: Sink) {
+  const s = state.session;
+  if (!s || s.role !== 'receive') return;
+  const rp = s.pairing as ReceiverPairing;
+  if (!rp.manifest || rp.phase !== 'review') return;
+  s.approval = { manifest: rp.manifest, sink };
+  void rp.accept();
+  notify();
+}
+
+export function declineTransfer() {
+  const s = state.session;
+  if (s?.role === 'receive') (s.pairing as ReceiverPairing).reject();
+  notify();
 }
 
 function armReceiver(s: Session) {
@@ -178,6 +194,17 @@ function armReceiver(s: Session) {
     s.recorded = false;
     s.progress = r.snapshot();
     s.startedAt = Date.now();
+    const ap = s.approval;
+    if (ap) {
+      s.approval = null; // an approval covers exactly one transfer
+      if (matchesApproved(ap.manifest, o)) {
+        r.onFileSaved = (_m, name) => {
+          s.savedNames.push(name);
+          notify();
+        };
+        r.accept(ap.sink); // the user already approved exactly these files
+      } else r.reject('The files did not match what was approved.');
+    }
     notify();
   };
   r.onProgress = (p) => {
@@ -187,6 +214,7 @@ function armReceiver(s: Session) {
   r.onFinal = (p) => {
     s.progress = p;
     record(s, 'received');
+    s.pairing.releaseSignaling();
     notify();
     // allow another transfer on the same open connection
     if (s.channel && s.channel.readyState === 'open') queueMicrotask(() => armReceiver(s));
@@ -221,7 +249,7 @@ function record(s: Session, direction: 'sent' | 'received') {
     at: Date.now(),
     direction,
     status: p.state as HistoryEntry['status'],
-    peer: s.peer.peerName || 'Unknown device',
+    peer: peerLabel(s) === 'the other device' ? 'Unknown device' : peerLabel(s),
     files: p.files.map((f) => ({ name: f.meta.path.join('/'), size: f.meta.size })).slice(0, 200),
     total: p.total,
     error: p.error,

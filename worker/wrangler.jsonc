@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "flashdrop-signaling",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-05-01",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [
+      { "name": "SESSION", "class_name": "SessionRoom" },
+      { "name": "LIMITER", "class_name": "Limiter" }
+    ]
+  },
+  // Workers Free only supports SQLite-backed Durable Objects.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SessionRoom", "Limiter"] }],
+  "vars": {
+    // Origins allowed to call the API from a browser. Change if your Pages URL differs.
+    "ALLOWED_ORIGINS": "https://srivarshan3005-oss.github.io",
+    "MAX_SESSIONS_PER_DAY": "3000",
+    "MAX_TURN_PER_DAY": "2000",
+    "TURN_TTL_SECONDS": "3600"
+    // TURN is OFF until you set TURN_KEY_ID (var) and TURN_API_TOKEN (secret). See worker/README.md.
+  },
+  "observability": { "enabled": false }
+}

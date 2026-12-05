@@ -3,6 +3,7 @@ import { h, icon, clear, toastAction } from './ui/dom';
 import type { Screen } from './ui/components';
 import { aboutScreen, helpScreen, historyDetailScreen, historyScreen, homeScreen, pairScreen, privacyScreen, receiveScreen, scanScreen, sendScreen, settingsScreen, transferScreen } from './ui/screens';
 import { state, subscribe, updateSettings } from './app/session';
+import { parseJoinHash } from './core/signal-link';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
@@ -45,6 +46,14 @@ const main = h('main', { class: 'main', id: 'main' });
 let current: Screen | null = null;
 let currentPath = '';
 
+/** A phone camera app (or a pasted link) opened a FlashDrop join link. Take the token out of the URL right away. */
+function joinLinkScreen(): Screen {
+  const info = parseJoinHash(location.hash);
+  if (info) state.pendingJoin = info;
+  history.replaceState(null, '', `${location.pathname}${location.search}#/receive`);
+  return receiveScreen();
+}
+
 function route(): Screen {
   const hash = location.hash.replace(/^#/, '') || '/';
   const [, a, b] = hash.split('/');
@@ -53,7 +62,8 @@ function route(): Screen {
     case 'send': return sendScreen();
     case 'receive': return receiveScreen();
     case 'pair': return pairScreen();
-    case 'scan': return scanScreen(b === 'send' ? 'send' : 'receive');
+    case 'scan': return scanScreen();
+    case 'join': return joinLinkScreen();
     case 'transfer': return transferScreen();
     case 'history': return b ? historyDetailScreen(decodeURIComponent(b).slice(0, 64)) : historyScreen();
     case 'settings': return settingsScreen();
