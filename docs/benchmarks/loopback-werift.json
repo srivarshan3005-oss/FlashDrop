@@ -1,0 +1,93 @@
+{
+  "kind": "loopback (werift, one Node process, one machine)",
+  "notNetwork": true,
+  "env": {
+    "node": "v22.23.5",
+    "os": "linux 6.18.44-fc-v1252",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cores": 1,
+    "ramGB": 4
+  },
+  "receivers": 1,
+  "diskWrites": "none (receiver discards bytes after SHA-256)",
+  "rows": [
+    {
+      "sizeMB": 100,
+      "adaptive": false,
+      "result": "completed",
+      "verified": true,
+      "seconds": 8.07,
+      "avgMBps": 12.4,
+      "peakMBps": 15.9,
+      "finalChunkKiB": 64,
+      "cpuSecondsBothPeers": 7.39,
+      "rssMB": 152,
+      "heapMB": 28
+    },
+    {
+      "sizeMB": 100,
+      "adaptive": true,
+      "result": "completed",
+      "verified": true,
+      "seconds": 7.64,
+      "avgMBps": 13.1,
+      "peakMBps": 16.1,
+      "finalChunkKiB": 32,
+      "cpuSecondsBothPeers": 6.88,
+      "rssMB": 150,
+      "heapMB": 25
+    },
+    {
+      "sizeMB": 500,
+      "adaptive": false,
+      "result": "completed",
+      "verified": true,
+      "seconds": 33.21,
+      "avgMBps": 15.1,
+      "peakMBps": 17.9,
+      "finalChunkKiB": 64,
+      "cpuSecondsBothPeers": 32.19,
+      "rssMB": 158,
+      "heapMB": 22
+    },
+    {
+      "sizeMB": 500,
+      "adaptive": true,
+      "result": "completed",
+      "verified": true,
+      "seconds": 32.78,
+      "avgMBps": 15.3,
+      "peakMBps": 17.3,
+      "finalChunkKiB": 32,
+      "cpuSecondsBothPeers": 31.83,
+      "rssMB": 154,
+      "heapMB": 23
+    },
+    {
+      "sizeMB": 1024,
+      "adaptive": false,
+      "result": "completed",
+      "verified": true,
+      "seconds": 61.94,
+      "avgMBps": 16.5,
+      "peakMBps": 18.7,
+      "finalChunkKiB": 64,
+      "cpuSecondsBothPeers": 60.82,
+      "rssMB": 147,
+      "heapMB": 27
+    },
+    {
+      "sizeMB": 1024,
+      "adaptive": true,
+      "result": "completed",
+      "verified": true,
+      "seconds": 64.33,
+      "avgMBps": 15.9,
+      "peakMBps": 17.8,
+      "finalChunkKiB": 32,
+      "cpuSecondsBothPeers": 63.13,
+      "rssMB": 152,
+      "heapMB": 32
+    }
+  ]
+}

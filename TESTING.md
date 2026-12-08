@@ -24,3 +24,20 @@ Windows 11 Chrome = sender; Android Chrome = receiver. Record each result honest
 7. Large file (several hundred MB) PC → phone: note whether the phone browser holds it in memory (it will refuse files above its memory cap).
 8. Cancel from each side mid-transfer; close the phone tab mid-transfer.
 9. Scan the QR with the phone's normal camera app: it should open FlashDrop at the review screen.
+
+
+## Test status
+
+The current, dated results (what ran, what failed, what was not run) are in [docs/TEST-REPORT.md](docs/TEST-REPORT.md). This file does not repeat numbers, so they cannot go stale.
+
+### Running the browser tests
+
+- `npm run test:e2e` builds the app in e2e mode and starts a real Worker (workerd), a test TURN server and the preview server. Specs: `app`, `offline`, `transfer`, `modes`, `rendering` (production CSS, CSP, six layouts, install), `dev-rendering` (Vite dev server on port 5174, started with `--bypass-lock` so it does not clash with your own dev server) and `features`.
+- Each test has a 120 s budget; the slow ones (receiver disappears, queue) set 150 s.
+- A running `vite` or `vite preview` on the same port makes Vite 8 refuse to start a second one. Stop old servers first.
+- Where Playwright's browser download is blocked, install a Chromium binary another way (for example the npm package `@sparticuz/chromium`), then set `FD_CHROMIUM` to the unpacked binary and `FD_CHROMIUM_ARGS="--no-sandbox --disable-gpu"`. That binary is a headless build, not stock Chrome.
+- The dev-server CSS regression is also covered without a browser by `tests/unit/csp.test.ts` (production and dev policy, no `unsafe-inline`/`unsafe-eval`).
+
+### Not covered by any automated test
+
+Windows 11 and Windows PowerShell 5.1; Firefox and WebKit; Android and iOS browsers; real cameras; real separate networks, NATs or carrier networks; the deployed Worker; three to eight real receivers; real OS clipboard, share sheet, notifications and wake lock (those browser APIs are stubbed in unit tests).

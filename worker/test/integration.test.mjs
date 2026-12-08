@@ -278,3 +278,174 @@ describe('TURN credentials (against a local stand-in for the Cloudflare API)', (
     sender.close(); receiver.close();
   });
 });
+
+describe('multi-receiver lobby (one QR, each receiver approved individually)', () => {
+  let lw;
+  before(async () => { lw = await start(8812, { MAX_LOBBY_RECEIVERS: '2', LOBBY_TTL_SECONDS: '8', MAX_SESSIONS_PER_IP_PER_10MIN: '1000' }); });
+  const post = async (path, body) => {
+    const r = await fetch(`${lw.url}${path}`, { method: 'POST', headers: { Origin: ORIGIN, 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  };
+  const openLobby = async () => {
+    const { status, body } = await post('/v1/lobbies');
+    assert.equal(status, 201);
+    const sender = new Client(lw.url, body.id, ORIGIN, 'lobbies');
+    await sender.opened;
+    sender.send({ t: 'auth', token: body.senderToken });
+    assert.equal((await sender.expect('ready')).max, 2);
+    return { body, sender };
+  };
+
+  it('creates lobbies with a 256-bit id, 128-bit tokens and a receiver cap', async () => {
+    const { body, sender } = await openLobby();
+    assert.match(body.id, /^[A-Za-z0-9_-]{43}$/);
+    assert.match(body.senderToken, /^[A-Za-z0-9_-]{22}$/);
+    assert.match(body.joinToken, /^[A-Za-z0-9_-]{22}$/);
+    assert.equal(body.max, 2);
+    sender.close();
+  });
+
+  it('claim -> sender approves -> receiver gets its own session and both sides can signal', async () => {
+    const { body, sender } = await openLobby();
+    const c = await post(`/v1/lobbies/${body.id}/claims`, { token: body.joinToken, name: 'Phone\u0007 A' });
+    assert.equal(c.status, 201);
+    const req = await sender.expect('claim');
+    assert.equal(req.name, 'Phone A');
+    assert.equal(req.claimId, c.body.claimId);
+    assert.equal((await post(`/v1/lobbies/${body.id}/claims/${c.body.claimId}/poll`, { pollToken: c.body.pollToken })).body.status, 'pending');
+    sender.send({ t: 'approve', claimId: req.claimId });
+    const slot = await sender.expect('slot');
+    assert.match(slot.ticket.id, /^[A-Za-z0-9_-]{43}$/);
+    assert.ok(!('joinToken' in slot.ticket), 'the sender never receives the receiver join token');
+    const polled = await post(`/v1/lobbies/${body.id}/claims/${c.body.claimId}/poll`, { pollToken: c.body.pollToken });
+    assert.equal(polled.body.status, 'approved');
+    assert.equal(polled.body.sessionId, slot.ticket.id);
+    const s = new Client(lw.url, slot.ticket.id);
+    await s.opened;
+    s.send({ t: 'auth', role: 'sender', token: slot.ticket.senderToken });
+    await s.expect('ready');
+    const r = new Client(lw.url, polled.body.sessionId);
+    await r.opened;
+    r.send({ t: 'auth', role: 'receiver', token: polled.body.joinToken });
+    await r.expect('ready');
+    await s.expect('peer');
+    s.send({ t: 'offer', sdp: SDP });
+    assert.equal((await r.expect('offer')).sdp, SDP);
+    s.close(); r.close(); sender.close();
+  });
+
+  it('every receiver gets a different session; rejected receivers get nothing', async () => {
+    const { body, sender } = await openLobby();
+    const a = (await post(`/v1/lobbies/${body.id}/claims`, { token: body.joinToken, name: 'A' })).body;
+    const b = (await post(`/v1/lobbies/${body.id}/claims`, { token: body.joinToken, name: 'B' })).body;
+    await sender.expect('claim'); await sender.expect('claim');
+    sender.send({ t: 'approve', claimId: a.claimId });
+    sender.send({ t: 'reject', claimId: b.claimId });
+    await sender.expect('slot');
+    await new Promise((r) => setTimeout(r, 200));
+    const pa = (await post(`/v1/lobbies/${body.id}/claims/${a.claimId}/poll`, { pollToken: a.pollToken })).body;
+    const pb = (await post(`/v1/lobbies/${body.id}/claims/${b.claimId}/poll`, { pollToken: b.pollToken })).body;
+    assert.equal(pa.status, 'approved');
+    assert.deepEqual(pb, { status: 'rejected' });
+    sender.close();
+  });
+
+  it('refuses oversized request bodies without reading them all (declared and streamed)', async () => {
+    // The limit is 2000 bytes. Every oversized body below is a syntactically valid claim with the correct join token,
+    // so a 413 can only come from the size limit; if the Worker buffered and parsed it, a claim would be created.
+    const { body, sender } = await openLobby();
+    const path = `/v1/lobbies/${body.id}/claims`;
+    const headers = { Origin: ORIGIN, 'Content-Type': 'application/json' };
+    const oversized = JSON.stringify({ token: body.joinToken, name: 'x'.repeat(5000) });
+    assert.ok(Buffer.byteLength(oversized) > 2000);
+
+    // 1. Declared length: Content-Length is over the limit, so it is refused before any of the body is read.
+    const declared = await fetch(`${lw.url}${path}`, { method: 'POST', headers, body: oversized });
+    assert.equal(declared.status, 413);
+    assert.deepEqual(await declared.json(), { error: 'too-large' });
+
+    // Streamed requests use chunked encoding and have no Content-Length. They go through node:http, which sends this small
+    // body in one write. With fetch() the body arrives across several event-loop turns, and the Worker's refusal (it stops
+    // reading and answers 413) can race with the local dev proxy that is still forwarding the rest. The proxy then replies
+    // 500 "Network connection lost" or resets the socket, and the client never sees the 413. That is a transport race, not a
+    // limit failure. Over 1500 consecutive runs of each shape below produced 413 {"error":"too-large"} every time.
+    const streamed = (end) => new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1', port: new URL(lw.url).port, path, method: 'POST', agent: false,
+        headers: { ...headers, 'Transfer-Encoding': 'chunked' }
+      }, (res) => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (d) => (text += d));
+        res.on('error', reject);
+        res.on('end', () => {
+          req.destroy();
+          resolve({ status: res.statusCode, text });
+        });
+      });
+      req.on('error', reject);
+      req.setTimeout(8000, () => req.destroy(new Error('no response within 8 s')));
+      req.write(oversized);
+      if (end) req.end();
+    });
+
+    // 2. Streamed, complete body (no Content-Length): cut off once it passes the limit.
+    const complete = await streamed(true);
+    assert.equal(complete.status, 413);
+    assert.deepEqual(JSON.parse(complete.text), { error: 'too-large' });
+
+    // 3. Streamed and never finished: the Worker answers 413 while the client is still holding the body open, so an endless
+    //    body cannot make it wait for, or buffer, all of it.
+    const openEnded = await streamed(false);
+    assert.equal(openEnded.status, 413);
+    assert.deepEqual(JSON.parse(openEnded.text), { error: 'too-large' });
+
+    // 4. None of the oversized requests created a claim: the first claim the sender sees is the normal one sent next.
+    const ok = await fetch(`${lw.url}${path}`, { method: 'POST', headers, body: JSON.stringify({ token: body.joinToken, name: 'Normal' }) });
+    assert.equal(ok.status, 201);
+    const first = await sender.expect('claim');
+    assert.equal(first.name, 'Normal');
+    assert.equal(first.claimId, (await ok.json()).claimId);
+    sender.close();
+  });
+
+  it('refuses wrong tokens and foreign poll tokens', async () => {
+    const { body, sender } = await openLobby();
+    assert.equal((await post(`/v1/lobbies/${body.id}/claims`, { token: 'x'.repeat(22), name: 'Evil' })).status, 403);
+    const c = (await post(`/v1/lobbies/${body.id}/claims`, { token: body.joinToken, name: 'A' })).body;
+    assert.equal((await post(`/v1/lobbies/${body.id}/claims/${c.claimId}/poll`, { pollToken: 'y'.repeat(22) })).status, 404);
+    const bad = new Client(lw.url, body.id, ORIGIN, 'lobbies');
+    await bad.opened;
+    bad.send({ t: 'auth', token: body.joinToken }); // the join token is not the sender token
+    assert.equal((await bad.expect('error')).code, 'unauthorized');
+    sender.close();
+  });
+
+  it('a lobby stops admitting receivers at its cap', async () => {
+    const { body, sender } = await openLobby();
+    for (const n of ['A', 'B']) {
+      const c = (await post(`/v1/lobbies/${body.id}/claims`, { token: body.joinToken, name: n })).body;
+      const req = await sender.expect('claim');
+      assert.equal(req.claimId, c.claimId);
+      sender.send({ t: 'approve', claimId: req.claimId });
+      await sender.expect('slot');
+    }
+    const third = await post(`/v1/lobbies/${body.id}/claims`, { token: body.joinToken, name: 'C' });
+    assert.equal(third.status, 409);
+    assert.equal(third.body.error, 'full');
+    sender.close();
+  });
+
+  it('delivers requests that arrived before the sender connected, and expires with the lobby', async () => {
+    const { status, body } = await post('/v1/lobbies');
+    assert.equal(status, 201);
+    await post(`/v1/lobbies/${body.id}/claims`, { token: body.joinToken, name: 'Early' });
+    const sender = new Client(lw.url, body.id, ORIGIN, 'lobbies');
+    await sender.opened;
+    sender.send({ t: 'auth', token: body.senderToken });
+    await sender.expect('ready');
+    assert.equal((await sender.expect('claim')).name, 'Early');
+    await new Promise((r) => setTimeout(r, 9000));
+    assert.equal((await post(`/v1/lobbies/${body.id}/claims`, { token: body.joinToken, name: 'Late' })).status, 404);
+  });
+});

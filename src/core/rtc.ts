@@ -1,5 +1,6 @@
 import type { Channel } from './protocol';
 import { toB64Url, type IceCandidateInit } from '../shared/signaling-protocol';
+import { analyzeStats, type PathReport } from './diagnostics';
 
 /**
  * RTCPeerConnection + DataChannel wrapper using trickle ICE. Signaling is somebody else's job: the Peer hands every
@@ -22,6 +23,13 @@ export interface PeerOptions {
   disconnectGraceMs?: number;
   /** base64url SHA-256 DTLS fingerprint that the remote offer must carry. Set by the receiver from the QR code. */
   pinFingerprint?: string;
+  /**
+   * Strict direct-only policy (Global Direct and Local modes): TURN servers are never configured, remote relay
+   * candidates are ignored, and the channel is only announced after the selected ICE path was verified as direct.
+   */
+  directOnly?: boolean;
+  /** Share one DTLS certificate between several peers so a single QR fingerprint pins all of them. */
+  certificates?: RTCCertificate[];
   /** Test hook: RTCPeerConnection implementation. */
   rtc?: typeof RTCPeerConnection;
   onSignal: (m: PeerSignal) => void;
@@ -58,8 +66,13 @@ export function matchesPin(sdp: string, pin: string): boolean {
   return fps.length > 0 && fps.every((f) => f.alg === 'sha-256' && fingerprintToB64(f.hex) === pin);
 }
 
+const isTurnUrl = (s: RTCIceServer) => [s.urls].flat().some((u) => /^turns?:/i.test(u));
+export const isRelayCandidate = (candidate: string) => / typ relay(?: |$)/.test(candidate);
+
 export class Peer {
   state: PeerState = 'new';
+  /** remote relay candidates dropped because of the direct-only policy */
+  blockedRelay = 0;
   failure = '';
   connectionPath: ConnectionPath = 'unknown';
   onState: ((s: PeerState) => void) | null = null;
@@ -80,8 +93,8 @@ export class Peer {
 
   constructor(private opts: PeerOptions) {
     const RTC = opts.rtc ?? RTCPeerConnection;
-    this.baseServers = opts.iceServers;
-    this.pc = new RTC({ iceServers: opts.iceServers, iceTransportPolicy: opts.relayOnly ? 'relay' : 'all' });
+    this.baseServers = opts.directOnly ? opts.iceServers.filter((s) => !isTurnUrl(s)) : opts.iceServers;
+    this.pc = new RTC({ iceServers: this.baseServers, iceTransportPolicy: opts.relayOnly && !opts.directOnly ? 'relay' : 'all', ...(opts.certificates?.length ? { certificates: opts.certificates } : {}) });
     this.pc.onconnectionstatechange = () => this.onPcState();
     this.pc.oniceconnectionstatechange = () => this.onPcState();
     this.pc.onicecandidate = (e) => {
@@ -105,6 +118,9 @@ export class Peer {
   /* ------------------------------------------------------------ failures */
 
   private explainFailure(): string {
+    if (this.opts.directOnly) {
+      return 'A direct connection between the two devices could not be established. Strict NAT, carrier-grade NAT, a firewall or a VPN on either side can prevent it, and this mode never falls back to a relay. Try again, switch one device to a different network, or use Online mode if a relay is acceptable.';
+    }
     return this.opts.hasRelay
       ? 'The two devices could not connect, even through the relay. A very strict firewall may be blocking both. Try the same Wi-Fi network on both devices.'
       : 'The two devices could not connect directly. This is common when one of them is on mobile data or a strict office or school network. Try again with both devices on the same Wi-Fi, or ask whoever runs this FlashDrop to enable the relay.';
@@ -180,6 +196,16 @@ export class Peer {
     const announce = () => {
       if (this.timer) clearTimeout(this.timer);
       this.timer = null;
+      if (this.opts.directOnly) {
+        void this.verifyDirect().then((ok) => {
+          if (this.state === 'closed' || this.state === 'failed') return;
+          if (!ok) return this.fail('The connection was not a verified direct path, so FlashDrop refused to transfer anything. ' + this.explainFailure());
+          this.set('connected');
+          this.pathTimer = setTimeout(() => void this.detectPath(), 1500);
+          this.onChannel?.(dc as unknown as Channel);
+        });
+        return;
+      }
       this.set('connected');
       this.pathTimer = setTimeout(() => void this.detectPath(), 1500);
       void this.detectPath();
@@ -191,24 +217,55 @@ export class Peer {
 
   /** Whether the selected route is a direct one or goes through the relay. Reported to the user honestly. */
   async detectPath(): Promise<ConnectionPath> {
-    try {
-      const stats = await this.pc.getStats();
-      const byId = new Map<string, Record<string, unknown>>();
-      stats.forEach((r) => byId.set(String(r.id), r as unknown as Record<string, unknown>));
-      let pair: Record<string, unknown> | undefined;
-      byId.forEach((r) => {
-        if (r.type === 'transport' && typeof r.selectedCandidatePairId === 'string') pair = byId.get(r.selectedCandidatePairId);
-      });
-      if (!pair) byId.forEach((r) => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r; });
-      if (pair) {
-        const types = [pair.localCandidateId, pair.remoteCandidateId].map((id) => byId.get(String(id))?.candidateType);
-        this.connectionPath = types.includes('relay') ? 'relay' : types.every(Boolean) ? 'direct' : 'unknown';
-        this.onState?.(this.state);
-      }
-    } catch {
-      /* stats unavailable: leave as unknown */
+    const r = await this.diagnostics();
+    if (r && r.path !== 'unknown') {
+      this.connectionPath = r.path;
+      this.onState?.(this.state);
     }
     return this.connectionPath;
+  }
+
+  /** Largest single DataChannel message the peer accepts (negotiated). Conservative 64 KiB when it cannot be read. */
+  get maxMessageSize(): number {
+    const m = (this.pc as unknown as { sctp?: { maxMessageSize?: number } }).sctp?.maxMessageSize;
+    return typeof m === 'number' && m > 0 ? Math.min(m, 256 * 1024) : 64 * 1024;
+  }
+
+  /** Safe-to-display connection report (candidate types, protocol, RTT, counters). Null when stats are unavailable. */
+  async diagnostics(): Promise<PathReport | null> {
+    try {
+      return analyzeStats((await this.pc.getStats()) as unknown as Map<string, Record<string, unknown>>);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Direct-only gate: the selected pair must be reported as non-relay. A few retries, because stats lag the channel opening. */
+  private async verifyDirect(): Promise<boolean> {
+    for (let i = 0; i < 8; i++) {
+      const r = await this.diagnostics();
+      if (r?.path === 'relay') return false;
+      if (r?.path === 'direct') {
+        this.connectionPath = 'direct';
+        return true;
+      }
+      await new Promise((res) => setTimeout(res, 150));
+    }
+    return false;
+  }
+
+  /** Non-trickle helper (Local mode): resolves with the local description including every gathered candidate. */
+  async gatheredSdp(timeoutMs = 4000, graceMs = 11_000): Promise<string> {
+    const wait = () => new Promise((r) => setTimeout(r, 40));
+    const hasCandidate = () => /a=candidate:/.test(this.pc.localDescription?.sdp ?? '');
+    const end = Date.now() + timeoutMs;
+    while (this.pc.iceGatheringState !== 'complete' && Date.now() < end) await wait();
+    // Some browsers never report "complete", and a slow or busy device may not have produced its first candidate within
+    // the normal wait. While there is still nothing to offer, keep waiting up to a hard cap. Once a candidate exists
+    // (the usual case) or gathering has finished, this adds no delay.
+    const hardEnd = end + graceMs;
+    while (!hasCandidate() && this.pc.iceGatheringState !== 'complete' && Date.now() < hardEnd) await wait();
+    return this.pc.localDescription?.sdp ?? '';
   }
 
   /* ------------------------------------------------------------ offerer (sender) */
@@ -275,6 +332,10 @@ export class Peer {
   /** Add a remote candidate (already validated by the signaling layer). Duplicates are ignored. */
   async addRemoteCandidate(c: IceCandidateInit | null): Promise<void> {
     if (!c) return; // end-of-candidates is implicit
+    if (this.opts.directOnly && isRelayCandidate(c.candidate)) {
+      this.blockedRelay++;
+      return;
+    }
     if (this.seen.has(c.candidate)) return;
     this.seen.add(c.candidate);
     if (!this.remoteSet && this.pc.remoteDescription === null) {
@@ -299,6 +360,7 @@ export class Peer {
   }
 
   private applyServers(extra: RTCIceServer[]) {
+    if (this.opts.directOnly) return; // never configure a relay in direct-only mode
     if (!extra.length) return;
     if (extra.some((s) => [s.urls].flat().some((u) => u.startsWith('turn')))) this.opts.hasRelay = true;
     try {
@@ -317,5 +379,24 @@ export class Peer {
       /* ignore */
     }
     this.set('closed');
+  }
+}
+
+/**
+ * One DTLS certificate shared by every peer of a multi-receiver lobby, so the single QR code can pin them all.
+ * Returns null when the browser cannot generate certificates (multi-receiver is then unavailable, honestly).
+ */
+export async function createSharedCertificate(RTC: typeof RTCPeerConnection = RTCPeerConnection): Promise<{ certificate: RTCCertificate; fingerprint: string } | null> {
+  try {
+    const gen = (RTC as unknown as { generateCertificate?: (a: { name: string; namedCurve: string }) => Promise<RTCCertificate> }).generateCertificate;
+    if (!gen) return null;
+    const certificate = await gen.call(RTC, { name: 'ECDSA', namedCurve: 'P-256' });
+    const pc = new RTC({ certificates: [certificate], iceServers: [] });
+    pc.createDataChannel('fp');
+    const offer = await pc.createOffer();
+    pc.close();
+    return { certificate, fingerprint: pinFromSdp(offer.sdp ?? '') };
+  } catch {
+    return null;
   }
 }

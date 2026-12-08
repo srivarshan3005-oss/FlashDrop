@@ -26,7 +26,15 @@ export type Msg =
   | { t: 'pause' }
   | { t: 'resume' }
   | { t: 'cancel'; reason?: string }
-  | { t: 'done' };
+  | { t: 'done' }
+  | { t: 'ping'; n: number; ts: number }
+  | { t: 'pong'; n: number; ts: number }
+  | { t: 'text'; id: string; text: string };
+
+export const MAX_TEXT_CHARS = 20_000;
+/** Remove control characters (keeping tab and newline) and bidi overrides from untrusted text. */
+// eslint-disable-next-line no-control-regex
+export const cleanMessageText = (s: string): string => s.replace(/\r/g, '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '');
 
 export class ProtocolError extends Error {}
 
@@ -77,6 +85,13 @@ export function parseMsg(raw: string, limits: { maxTotal?: number } = {}): Msg {
     case 'reject':
     case 'cancel':
       return { t: m.t, reason: isStr(m.reason, 200) ? m.reason : undefined };
+    case 'ping':
+    case 'pong':
+      if (!isInt(m.n) || typeof m.ts !== 'number' || !Number.isFinite(m.ts)) break;
+      return { t: m.t, n: m.n, ts: m.ts };
+    case 'text':
+      if (!isStr(m.id, 64) || !isStr(m.text, MAX_TEXT_CHARS)) break;
+      return { t: 'text', id: m.id, text: cleanMessageText(m.text) };
     case 'file-start':
       if (!isInt(m.id)) break;
       return { t: 'file-start', id: m.id };

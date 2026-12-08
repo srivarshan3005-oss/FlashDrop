@@ -118,13 +118,13 @@ export async function createSession(url, origin = ORIGIN) {
 
 /** WebSocket client with an awaitable message queue. */
 export class Client {
-  constructor(url, id, origin = ORIGIN) {
+  constructor(url, id, origin = ORIGIN, kind = 'sessions') {
     this.msgs = [];
     this.waiters = [];
     this.closed = null;
 
     this.ws = new WebSocket(
-      `${url.replace('http', 'ws')}/v1/sessions/${id}/ws`,
+      `${url.replace('http', 'ws')}/v1/${kind}/${id}/ws`,
       { headers: origin ? { Origin: origin } : {} }
     );
 

@@ -3,13 +3,13 @@ import jsQR from 'jsqr';
 
 export const QR_LABEL = 'Scan this QR code to pair devices';
 
-export function qrCanvas(page: Page): Locator {
-  return page.getByLabel(QR_LABEL);
+export function qrCanvas(page: Page, label: string = QR_LABEL): Locator {
+  return page.getByLabel(label);
 }
 
 /** Wait until the QR code is genuinely visible (no sleeps), then return the payload decoded from its pixels. */
-export async function readVisibleQrPayload(page: Page): Promise<string | null> {
-  const canvas = qrCanvas(page);
+export async function readVisibleQrPayload(page: Page, label: string = QR_LABEL): Promise<string | null> {
+  const canvas = qrCanvas(page, label);
   await expect(canvas).toBeVisible({ timeout: 15_000 });
   const img = await canvas.evaluate((el: HTMLCanvasElement) => {
     const d = el.getContext('2d')!.getImageData(0, 0, el.width, el.height);

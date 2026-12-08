@@ -1,7 +1,7 @@
 import type { Plugin } from 'vite';
 import { loadEnv } from 'vite';
 import { defineConfig } from 'vitest/config';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string };
@@ -54,10 +54,37 @@ function signalingCsp(raw: string | undefined): Plugin {
   };
 }
 
-export default defineConfig(({ mode }) => ({
-  base: '/FlashDrop/',
-  define: { __APP_VERSION__: JSON.stringify(pkg.version) },
-  build: { target: 'es2022', assetsInlineLimit: 0, sourcemap: false },
-  plugins: [serviceWorker(), signalingCsp(loadEnv(mode, process.cwd(), 'VITE_').VITE_SIGNALING_URL ?? process.env.VITE_SIGNALING_URL)],
-  test: { include: ['tests/unit/**/*.test.ts'], environment: 'node' },
-}));
+/**
+ * Development server only. In `vite dev` every stylesheet is delivered as an injected <style> element, which the strict
+ * `style-src 'self'` policy blocks (the page then renders as unstyled HTML). Instead of adding 'unsafe-inline', the dev
+ * server gets a random per-start nonce: Vite stamps it on the <style> elements it injects, and exactly that nonce is
+ * allowed in the dev page's policy. Production builds extract CSS to a real .css file and contain neither this nonce nor
+ * any 'unsafe-inline'; `vite build` and `vite preview` never run this plugin.
+ */
+function devStyleNonce(nonce: string): Plugin {
+  return {
+    name: 'flashdrop-dev-style-nonce',
+    apply: 'serve',
+    transformIndexHtml: (html) =>
+      html
+        .replace("style-src 'self'", `style-src 'self' 'nonce-${nonce}'`)
+        .replace("connect-src 'self'", "connect-src 'self' ws://localhost:* ws://127.0.0.1:*"),
+  };
+}
+
+export default defineConfig(({ mode, command }) => {
+  const dev = command === 'serve';
+  const nonce = randomBytes(16).toString('base64');
+  return {
+    base: '/FlashDrop/',
+    define: { __APP_VERSION__: JSON.stringify(pkg.version) },
+    build: { target: 'es2022', assetsInlineLimit: 0, sourcemap: false },
+    html: dev ? { cspNonce: nonce } : undefined,
+    plugins: [
+      serviceWorker(),
+      signalingCsp(loadEnv(mode, process.cwd(), 'VITE_').VITE_SIGNALING_URL ?? process.env.VITE_SIGNALING_URL),
+      ...(dev ? [devStyleNonce(nonce)] : []),
+    ],
+    test: { include: ['tests/unit/**/*.test.ts'], environment: 'node' },
+  };
+});

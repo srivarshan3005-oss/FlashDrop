@@ -3,7 +3,9 @@ import { drawQr } from './qr';
 import { formatBytes, formatDuration, formatSpeed } from '../core/format';
 import { isPotentiallyExecutable } from '../core/sanitize';
 import type { SendItem, Progress, TransferState } from '../core/transfer';
-import { notify, peerLabel, type Session } from '../app/session';
+import { notify, peerLabel, sendTextMessage, type Session } from '../app/session';
+import { sparkline } from './graph';
+import { mergeSelection, pastedName } from '../core/selection';
 
 export interface Screen {
   el: HTMLElement;
@@ -38,13 +40,28 @@ export function wire() {
 /* ------------------------------------------------------------ file picks */
 export const selection: { items: SendItem[] } = { items: [] };
 
+/** Add to the selection, skipping exact duplicates (same path, size and modified time). */
+function addItems(incoming: SendItem[]) {
+  const { merged, skipped } = mergeSelection(selection.items, incoming);
+  selection.items.splice(0, selection.items.length, ...merged);
+  if (skipped) toast(`${skipped} duplicate${skipped === 1 ? '' : 's'} skipped.`);
+  notify();
+}
+
 export function addFiles(list: File[], folderRel = false) {
-  for (const f of list) {
+  addItems(list.map((f) => {
     const rel = folderRel ? ((f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name) : f.name;
     const path = rel.split('/').filter(Boolean);
-    selection.items.push({ file: f, path: path.length ? path : [f.name] });
-  }
-  notify();
+    return { file: f, path: path.length ? path : [f.name] };
+  }));
+}
+
+/** Files or images pasted from the clipboard (Ctrl/Cmd+V on the Send screen). */
+export function addPasted(files: File[]) {
+  addItems(files.map((f) => {
+    const name = pastedName(f.type, f.name);
+    return { file: name === f.name ? f : new File([f], name, { type: f.type }), path: [name] };
+  }));
 }
 
 interface FsEntry {
@@ -84,8 +101,8 @@ export async function addDropped(dt: DataTransfer) {
   } catch {
     toast('Some dropped items could not be read.', 'error');
   }
-  if (out.length) selection.items.push(...out);
-  notify();
+  if (out.length) addItems(out);
+  else notify();
 }
 
 export function selectionTotal(items = selection.items) {
@@ -97,8 +114,8 @@ export function fileRow(name: string, size: number, type: string, right?: Node |
 }
 
 /* ------------------------------------------------------------ code panel */
-export function codePanel() {
-  const canvas = h('canvas', { width: 320, height: 320, 'aria-label': 'Scan this QR code to pair devices' });
+export function codePanel(kind: 'link' | 'local' | 'lobby' = 'link') {
+  const canvas = h('canvas', { width: 320, height: 320, 'aria-label': kind === 'local' ? 'Local pairing code as a QR code' : kind === 'lobby' ? 'Scan this QR code to join this sender (several devices can scan it)' : 'Scan this QR code to pair devices' });
   const qrBox = h('div', { class: 'qr', hidden: true }, canvas);
   const qrNote = h('p', { class: 'muted small', hidden: true }, 'Could not draw the QR code. Start over and try again.');
   const expiry = h('p', { class: 'muted small' });
@@ -106,7 +123,18 @@ export function codePanel() {
   const bigCanvas = h('canvas');
   dlg.append(h('div', { class: 'stack' }, h('div', { class: 'qr' }, bigCanvas), h('button', { class: 'btn', onclick: () => dlg.close() }, 'Close')));
   const bigBtn = h('button', { class: 'btn', hidden: true, onclick: async () => { await drawQr(bigCanvas, drawn, Math.min(560, window.innerWidth - 80)); dlg.showModal(); } }, icon('qr'), 'Enlarge QR');
-  const el = h('div', { class: 'codebox' }, qrBox, qrNote, h('div', { class: 'row' }, bigBtn), expiry, dlg);
+  const copyBtn = h('button', { class: 'btn', hidden: true, id: 'copy-code', onclick: async () => { try { await navigator.clipboard.writeText(drawn); toast('Pairing code copied.'); } catch { toast('Could not copy. Select the code and copy it by hand.', 'error'); } } }, icon('copy'), kind === 'local' ? 'Copy code' : 'Copy pairing code');
+  const shareBtn = h('button', { class: 'btn', hidden: true, id: 'share-code', onclick: async () => { try { await navigator.share({ title: 'FlashDrop', text: 'Open this link in FlashDrop to receive files:', url: drawn }); } catch { /* cancelled */ } } }, icon('send'), 'Share invite');
+  // The code as text is created only when asked for, so the default screen has no manual code fields.
+  const textHolder = h('div', { class: 'stack' });
+  const showBtn = h('button', { class: 'btn', hidden: true, id: 'show-code', 'aria-expanded': 'false', onclick: () => {
+    const open = textHolder.childElementCount > 0;
+    clear(textHolder);
+    showBtn.setAttribute('aria-expanded', String(!open));
+    showBtn.textContent = open ? 'Show code as text' : 'Hide code text';
+    if (!open) { const t = h('textarea', { readonly: true, rows: 3, 'aria-label': kind === 'local' ? 'Local code' : 'Pairing code (the same link as the QR code)' }); t.value = drawn; textHolder.append(t); }
+  } }, 'Show code as text');
+  const el = h('div', { class: 'codebox' }, qrBox, qrNote, h('div', { class: 'row' }, bigBtn, copyBtn, showBtn, typeof navigator.share === 'function' ? shareBtn : null), textHolder, expiry, dlg);
   let drawn = '';
   return {
     el,
@@ -116,6 +144,10 @@ export function codePanel() {
         drawn = '';
         qrBox.hidden = true;
         bigBtn.hidden = true;
+        copyBtn.hidden = true;
+        shareBtn.hidden = true;
+        showBtn.hidden = true;
+        clear(textHolder);
         qrNote.hidden = true;
         expiry.textContent = 'Preparing your QR code…';
         return;
@@ -125,9 +157,14 @@ export function codePanel() {
         const ok = code ? await drawQr(canvas, code, 320) : false;
         qrBox.hidden = !ok;
         bigBtn.hidden = !ok;
+        copyBtn.hidden = false;
+        shareBtn.hidden = kind === 'local';
+        showBtn.hidden = false;
+        const ta = textHolder.querySelector('textarea');
+        if (ta) ta.value = code;
         qrNote.hidden = ok || !code;
       }
-      expiry.textContent = remainingMs > 0 ? `This QR code works for another ${formatDuration(remainingMs / 1000)} and can be scanned once.` : 'This QR code has expired. Start over to make a new one.';
+      expiry.textContent = kind === 'local' ? 'This code stays valid while both devices keep FlashDrop open. It works only on a shared local network.' : remainingMs > 0 ? `This QR code works for another ${formatDuration(remainingMs / 1000)}${kind === 'link' ? ' and can be scanned once' : ''}.` : 'This QR code has expired. Start over to make a new one.';
     },
   };
 }
@@ -155,12 +192,17 @@ export function transferView() {
   const sSpeed = stat('Speed (measured)');
   const sLeft = stat('Remaining');
   const sEta = stat('Time left');
+  const sPeak = stat('Peak (measured)');
+  const sRtt = stat('Latency');
+  const sChunk = stat('Chunk size');
+  const graph = h('div', { class: 'graph' });
+  const pathPill = h('span', { class: 'pill', hidden: true });
   const list = h('ul', { class: 'files' });
   const err = h('div', { class: 'notice bad', role: 'alert', hidden: true });
   const pauseBtn = h('button', { class: 'btn' });
   const cancelBtn = h('button', { class: 'btn danger' }, icon('x'), 'Cancel transfer');
   const saves = h('div', { class: 'stack', hidden: true });
-  const el = h('div', { class: 'stack' }, w.el, status, bar, h('div', { class: 'stats' }, sDone.el, sSpeed.el, sLeft.el, sEta.el), err, h('div', { class: 'row' }, pauseBtn, cancelBtn), saves, list);
+  const el = h('div', { class: 'stack' }, w.el, status, bar, h('div', { class: 'row' }, pathPill), graph, h('div', { class: 'stats' }, sDone.el, sSpeed.el, sLeft.el, sEta.el, sPeak.el, sRtt.el, sChunk.el), err, h('div', { class: 'row' }, pauseBtn, cancelBtn), saves, list);
   let savedKey = '';
   const urls: string[] = [];
 
@@ -191,6 +233,14 @@ export function transferView() {
       sSpeed.b.textContent = p.state === 'transferring' && p.rate > 0 ? formatSpeed(p.rate) : '–';
       sLeft.b.textContent = formatBytes(Math.max(0, p.total - p.bytes));
       sEta.b.textContent = p.state === 'transferring' && p.rate > 0 ? formatDuration((p.total - p.bytes) / p.rate) : '–';
+      sPeak.b.textContent = p.peak > 0 ? formatSpeed(p.peak) : '–';
+      sRtt.b.textContent = p.rtt !== null ? `${p.rtt} ms` : '–';
+      sChunk.b.textContent = p.chunk ? `${Math.round(p.chunk / 1024)} KiB` : '–';
+      graph.replaceChildren(sparkline(p.samples));
+      const path = s.pairing.connectionPath;
+      pathPill.hidden = path === 'unknown';
+      pathPill.className = `pill ${path === 'direct' ? 'direct' : path === 'relay' ? 'relay' : ''}`;
+      pathPill.textContent = path === 'direct' ? 'Direct device-to-device path' : path === 'relay' ? 'Through an encrypted relay' : '';
       err.hidden = !(final && p.state !== 'completed' && p.error);
       err.textContent = p.error ?? '';
       pauseBtn.hidden = final || p.state === 'awaiting-approval' || (p.state === 'paused' && p.pausedByPeer);
@@ -208,7 +258,9 @@ export function transferView() {
       for (const f of p.files) {
         const done = f.status === 'done';
         const badge = h('span', { class: `badge ${done ? 'ok' : f.status === 'failed' ? 'bad' : ''}` }, f.status === 'verifying' ? 'checking' : f.status === 'queued' ? 'waiting' : f.status === 'active' ? `${Math.round(f.meta.size ? (f.bytes / f.meta.size) * 100 : 100)}%` : f.status);
-        list.append(fileRow(f.meta.path.join('/'), f.meta.size, '', badge));
+        const row = fileRow(f.meta.path.join('/'), f.meta.size, '', badge);
+        if (f.sha256) row.append(h('div', { class: 'hash' }, `SHA-256 ${f.sha256}`, ' ', h('button', { class: 'btn ghost small', 'aria-label': `Copy SHA-256 of ${f.meta.name}`, onclick: () => { void navigator.clipboard?.writeText(f.sha256!); toast('SHA-256 copied.'); } }, 'Copy')));
+        list.append(row);
       }
 
       const key = s.saved.map((f) => f.name).join('|');
@@ -223,10 +275,58 @@ export function transferView() {
           for (const f of s.saved) {
             const url = URL.createObjectURL(f.blob);
             urls.push(url);
-            saves.append(h('a', { class: 'btn', href: url, download: f.name }, icon('download'), `Save ${f.name}`));
+            saves.append(h('div', { class: 'row' }, h('a', { class: 'btn', href: url, download: f.name }, icon('download'), `Save ${f.name}`), previewButton(f.blob, f.name)));
           }
         }
       }
+    },
+  };
+}
+
+/* ------------------------------------------------------------ preview */
+const PREVIEW_TEXT_MAX = 200 * 1024;
+const isImage = (name: string, type: string) => /^image\/(png|jpeg|gif|webp|bmp)$/.test(type) || /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
+const isText = (name: string, type: string) => type.startsWith('text/') || /\.(txt|md|csv|json|log|xml|ya?ml|ini)$/i.test(name);
+export const canPreview = (name: string, type: string) => isImage(name, type) || isText(name, type);
+
+/** A button that previews an image or short text file. Previews never run or open the file (SVG and HTML are not previewed). */
+export function previewButton(blob: Blob, name: string): HTMLElement {
+  const host = h('div', { class: 'preview', hidden: true });
+  let url = '';
+  const btn = h('button', { class: 'btn small', hidden: !canPreview(name, blob.type) }, 'Preview');
+  btn.onclick = async () => {
+    if (!host.hidden) { host.hidden = true; btn.textContent = 'Preview'; if (url) URL.revokeObjectURL(url); url = ''; return; }
+    host.replaceChildren();
+    if (isImage(name, blob.type) && !/svg/i.test(blob.type + name)) {
+      url = URL.createObjectURL(blob.type.startsWith('image/') ? blob : new Blob([blob], { type: 'image/png' }));
+      host.append(h('img', { src: url, alt: `Preview of ${name}` }));
+    } else {
+      const t = await blob.slice(0, PREVIEW_TEXT_MAX).text();
+      host.append(h('pre', null, t + (blob.size > PREVIEW_TEXT_MAX ? '\n… (truncated)' : '')));
+    }
+    host.hidden = false;
+    btn.textContent = 'Hide preview';
+  };
+  return h('div', { class: 'stack' }, btn, host);
+}
+
+/* ------------------------------------------------------------ messages */
+export function messagesPanel() {
+  const list = h('div', { class: 'msgs', role: 'log', 'aria-live': 'polite' });
+  const input = h('input', { type: 'text', id: 'msg-input', maxlength: 2000, placeholder: 'Send a short note or link…', 'aria-label': 'Message to the other device' });
+  const send = () => { if (sendTextMessage(input.value)) input.value = ''; else toast('Connect to a device first.', 'error'); };
+  const btn = h('button', { class: 'btn small', onclick: send }, icon('send', 16), 'Send');
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); send(); } });
+  const el = h('div', { class: 'stack' }, list, h('div', { class: 'row' }, input, btn), h('p', { class: 'muted small' }, 'Messages travel over the same direct channel. Links are shown as text and never opened for you.'));
+  let n = -1;
+  return {
+    el,
+    update(s: Session | null) {
+      const m = s?.messages ?? [];
+      if (m.length === n) return;
+      n = m.length;
+      list.replaceChildren(...m.map((x) => h('div', { class: `msg ${x.from === 'me' ? 'me' : ''}` }, x.text)));
+      list.scrollTop = list.scrollHeight;
     },
   };
 }

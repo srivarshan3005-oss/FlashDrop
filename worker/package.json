@@ -17,5 +17,9 @@
     "typescript": "^6.0.3",
     "wrangler": "^4.0.0",
     "ws": "^8.23.1"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261201.1": true
   }
 }

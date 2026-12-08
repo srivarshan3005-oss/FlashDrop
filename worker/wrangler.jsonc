@@ -7,11 +7,16 @@
   "durable_objects": {
     "bindings": [
       { "name": "SESSION", "class_name": "SessionRoom" },
-      { "name": "LIMITER", "class_name": "Limiter" }
+      { "name": "LIMITER", "class_name": "Limiter" },
+      { "name": "LOBBY", "class_name": "LobbyRoom" }
     ]
   },
   // Workers Free only supports SQLite-backed Durable Objects.
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SessionRoom", "Limiter"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["SessionRoom", "Limiter"] },
+    // v2 only ADDS the multi-receiver lobby class; existing session data and limits are untouched.
+    { "tag": "v2", "new_sqlite_classes": ["LobbyRoom"] }
+  ],
   "vars": {
     // Origins allowed to call the API from a browser. Change if your Pages URL differs.
     "ALLOWED_ORIGINS": "https://srivarshan3005-oss.github.io",

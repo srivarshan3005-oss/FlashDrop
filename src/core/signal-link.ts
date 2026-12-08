@@ -20,11 +20,14 @@ export interface JoinInfo {
   id: string;
   token: string;
   fp: string;
+  /** Global Direct: the link was made in direct-only mode, so this device must also refuse any relay */
+  direct?: boolean;
 }
 
 export class LinkError extends Error {}
 
-const HASH_RE = /^#\/join\/([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})$/;
+const HASH_RE = /^#\/join\/([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})(\.d)?$/;
+const LOBBY_RE = /^#\/lobby\/([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})(\.d)?$/;
 
 export function appBaseUrl(): string {
   return `${location.origin}${import.meta.env.BASE_URL}`;
@@ -32,13 +35,42 @@ export function appBaseUrl(): string {
 
 export function buildJoinLink(appBase: string, j: JoinInfo): string {
   if (!ID_RE.test(j.id) || !TOKEN_RE.test(j.token) || !FP_RE.test(j.fp)) throw new LinkError('Invalid session values.');
-  return `${appBase}#/join/${j.id}.${j.token}.${j.fp}`;
+  return `${appBase}#/join/${j.id}.${j.token}.${j.fp}${j.direct ? '.d' : ''}`;
+}
+
+/** The single QR link of a multi-receiver lobby. Same shape as a join link, but the token is multi-use. */
+export function buildLobbyLink(appBase: string, j: JoinInfo): string {
+  if (!ID_RE.test(j.id) || !TOKEN_RE.test(j.token) || !FP_RE.test(j.fp)) throw new LinkError('Invalid lobby values.');
+  return `${appBase}#/lobby/${j.id}.${j.token}.${j.fp}${j.direct ? '.d' : ''}`;
 }
 
 /** Parse a "#/join/..." hash. Returns null when the hash is not a join link. */
 export function parseJoinHash(hash: string): JoinInfo | null {
   const m = HASH_RE.exec(hash);
-  return m ? { id: m[1], token: m[2], fp: m[3] } : null;
+  return m ? { id: m[1], token: m[2], fp: m[3], ...(m[4] ? { direct: true } : {}) } : null;
+}
+
+export function parseLobbyHash(hash: string): JoinInfo | null {
+  const m = LOBBY_RE.exec(hash);
+  return m ? { id: m[1], token: m[2], fp: m[3], ...(m[4] ? { direct: true } : {}) } : null;
+}
+
+/** What a scanned QR code means: a one-to-one join link or a multi-receiver lobby link. */
+export type ScanResult = { kind: 'join'; info: JoinInfo } | { kind: 'lobby'; info: JoinInfo };
+
+export function parseScan(text: string, appBase: string = appBaseUrl()): ScanResult {
+  try {
+    const u = new URL(text);
+    const base = new URL(appBase);
+    if (text.length <= 400 && u.origin === base.origin && u.pathname === base.pathname) {
+      const lobby = parseLobbyHash(u.hash);
+      if (lobby) return { kind: 'lobby', info: lobby };
+    }
+  } catch {
+    /* not a URL: parseJoinLink gives the user-facing error */
+  }
+  // Everything else goes through the original parser so its specific messages (old codes, other apps, damage) are kept.
+  return { kind: 'join', info: parseJoinLink(text, appBase) };
 }
 
 /** Validate untrusted text read from a QR code. Throws LinkError with a message that is safe to show. */

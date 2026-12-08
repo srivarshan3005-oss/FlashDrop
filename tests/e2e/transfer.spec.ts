@@ -199,14 +199,27 @@ test('receiver pauses, then sender cancels mid-transfer; nothing is saved', asyn
 });
 
 test('closing the receiver mid-transfer fails the sender with a clear message', async ({ browser }) => {
+  // Setup (40 MB buffer, QR scan, accept) takes 20-35 s and ICE needs ~30 s to notice a vanished peer, so the default
+  // 60 s test budget was too small (this, not the app, was the cause of the long-standing failure of this test).
+  test.setTimeout(150_000);
   const a = await open(browser);
   const b = await open(browser);
   await startSending(a.page, [{ name: 'large.bin', mimeType: 'application/octet-stream', buffer: randomBytes(40 * 1024 * 1024) }]);
   await scanOnce(b.page, a.page);
   await b.page.getByRole('button', { name: 'Accept', exact: true }).click();
   await expect(a.page.getByText(/Sending to/)).toBeVisible({ timeout: 30_000 });
+  const closedAt = Date.now();
   await b.ctx.close();
-  await expect(a.page.getByText(/lost|closed/i).first()).toBeVisible({ timeout: 45_000 });
+  await expect(a.page.getByText('The connection to the other device was lost.').first()).toBeVisible({ timeout: 60_000 });
+  // Bounded detection: ICE disconnect (~5 s) + 8 s grace + one ICE-restart attempt (15 s). Fail if it ever takes over 50 s.
+  expect(Date.now() - closedAt).toBeLessThan(50_000);
+  // One-click retry is offered after the failure and starts a fresh pairing with the same files.
+  const oldLink = await a.page.getByLabel(QR_LABEL).count();
+  await expect(a.page.locator('#retry-btn')).toBeVisible();
+  await a.page.locator('#retry-btn').click();
+  await expect(a.page.getByLabel(QR_LABEL)).toBeVisible({ timeout: 20_000 });
+  await expect(a.page.getByText('large.bin').first()).toBeVisible();
+  expect(oldLink).toBeLessThanOrEqual(1);
   await a.ctx.close();
 });
 
@@ -326,5 +339,33 @@ test('TURN relay: with direct paths disabled, credentials come from the Worker a
   expect(calls.every((c) => c.authorised && c.ttl === 3600)).toBe(true);
   // The Cloudflare API token never reached either browser.
   expect(frames.join('')).not.toContain('e2e-secret-token');
+  await closeAll(a.ctx, b.ctx);
+});
+
+test('transfer queue: a second batch queued during the first is offered automatically and arrives intact', async ({ browser }) => {
+  test.setTimeout(150_000);
+  const a = await open(browser);
+  const b = await open(browser);
+  const first = randomBytes(24 * 1024 * 1024);
+  const second = randomBytes(1024 * 1024 + 5);
+  await startSending(a.page, [{ name: 'first.bin', mimeType: 'application/octet-stream', buffer: first }]);
+  await scanOnce(b.page, a.page);
+  await b.page.getByRole('button', { name: 'Accept', exact: true }).click();
+  // the Send screen keeps the current selection listed; clear it so the queued batch contains only the new file
+  await a.page.getByRole('button', { name: 'Clear list' }).click();
+  await a.page.locator('input[type=file]:not([webkitdirectory])').setInputFiles([{ name: 'second.bin', mimeType: 'application/octet-stream', buffer: second }]);
+  await expect(a.page.locator('#queue-btn')).toBeVisible({ timeout: 20_000 });
+  await a.page.locator('#queue-btn').click();
+  // first batch completes; the queued batch is then offered automatically over the same connection, and the receiver still approves it
+  // (the queue only advances after the first batch reached the 'completed', i.e. verified, state)
+  // (later batches arrive on the open data channel and are approved in the #recv-request panel)
+  await expect(b.page.locator('#recv-request')).toContainText('second.bin', { timeout: 90_000 });
+  await expect(b.page.locator('#recv-request')).not.toContainText('first.bin');
+  await b.page.locator('#recv-request').getByRole('button', { name: /^Accept/ }).click();
+  await expect(b.page.getByText('Received and verified')).toBeVisible({ timeout: 60_000 });
+  await expect(b.page.locator('a[download="second.bin"]')).toHaveCount(1, { timeout: 60_000 });
+  await expect(a.page.getByText(/Delivered to .* and verified/).first()).toBeVisible({ timeout: 30_000 });
+  const got = await downloads(b.page);
+  expect(got['second.bin']).toBe(sha(second));
   await closeAll(a.ctx, b.ctx);
 });
