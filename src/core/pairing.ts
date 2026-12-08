@@ -43,6 +43,19 @@ export interface ReceiverManifest {
 export type SenderPhase = 'creating' | 'waiting' | 'joined' | 'accepted' | 'connecting' | 'connected' | 'rejected' | 'failed' | 'closed';
 export type ReceiverPhase = 'joining' | 'review' | 'accepted' | 'connecting' | 'connected' | 'declined' | 'failed' | 'closed';
 
+/** What the session layer needs from any pairing flow (online one-scan, lobby slot, or local codes). */
+export interface PairingLike {
+  readonly phase: string;
+  readonly error: string;
+  readonly peer: Peer | null;
+  readonly connectionPath: ConnectionPath;
+  onChange: (() => void) | null;
+  onConnected: ((c: Channel) => void) | null;
+  remainingMs(): number;
+  releaseSignaling(): void;
+  close(): void;
+}
+
 const mono = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 abstract class PairingBase<P extends string> {
@@ -191,6 +204,10 @@ export interface SenderPairingOptions {
   files: FileDescriptor[];
   useStun: boolean;
   relayOnly?: boolean;
+  /** Global Direct: no relay, ever, and the selected path must be verified direct before data flows */
+  directOnly?: boolean;
+  /** Lobby slots share one certificate so the single QR fingerprint pins every slot */
+  certificates?: RTCCertificate[];
   rtc?: typeof RTCPeerConnection;
   connectTimeoutMs?: number;
 }
@@ -235,13 +252,15 @@ export class SenderPairing extends PairingBase<SenderPhase> {
       const peer = new Peer({
         iceServers: this.o.useStun ? STUN_SERVERS : [],
         relayOnly: this.o.relayOnly,
+        directOnly: this.o.directOnly,
+        certificates: this.o.certificates,
         rtc: this.o.rtc,
         connectTimeoutMs: this.o.connectTimeoutMs,
         onSignal: this.onPeerSignal,
       });
       this.bindPeer(peer);
       const { fingerprint } = await peer.prepareOffer();
-      this.link = buildJoinLink(this.o.appBase, { id: ticket.id, token: ticket.joinToken, fp: fingerprint });
+      this.link = buildJoinLink(this.o.appBase, { id: ticket.id, token: ticket.joinToken, fp: fingerprint, ...(this.o.directOnly ? { direct: true } : {}) });
       this.phase = 'waiting';
       this.timer(ready.remainingMs, () => {
         if (this.phase === 'waiting') this.fail(MESSAGES.expired, true);
@@ -274,7 +293,7 @@ export class SenderPairing extends PairingBase<SenderPhase> {
   /** The receiver scanned the QR: now (and only now) start ICE and send what the receiver must approve. */
   private async negotiate() {
     let extra: RTCIceServer[] = [];
-    if (this.turnAvailable) extra = (await this.sig?.requestTurn()) ?? [];
+    if (this.turnAvailable && !this.o.directOnly) extra = (await this.sig?.requestTurn()) ?? [];
     this.holdCandidates();
     const sdp = await this.peer!.startOffer(extra);
     this.send(buildManifest(this.o.deviceName, this.o.files));
@@ -337,6 +356,7 @@ export interface ReceiverPairingOptions {
   deviceName: string;
   useStun: boolean;
   relayOnly?: boolean;
+  directOnly?: boolean;
   rtc?: typeof RTCPeerConnection;
   connectTimeoutMs?: number;
 }
@@ -462,10 +482,12 @@ export class ReceiverPairing extends PairingBase<ReceiverPhase> {
     try {
       this.send({ t: 'accept', name: this.o.deviceName.slice(0, 60) });
       let extra: RTCIceServer[] = [];
-      if (this.turnAvailable) extra = (await this.sig?.requestTurn()) ?? [];
+      const direct = this.o.directOnly ?? this.o.join.direct ?? false;
+      if (this.turnAvailable && !direct) extra = (await this.sig?.requestTurn()) ?? [];
       const peer = new Peer({
         iceServers: this.o.useStun ? STUN_SERVERS : [],
         relayOnly: this.o.relayOnly,
+        directOnly: direct,
         rtc: this.o.rtc,
         connectTimeoutMs: this.o.connectTimeoutMs,
         pinFingerprint: this.o.join.fp,

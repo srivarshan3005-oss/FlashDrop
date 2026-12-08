@@ -20,3 +20,8 @@ Device name, settings and optional history (names, sizes, times) in local storag
 ## Minimum data in the QR code
 
 Session id, one-time token and a certificate fingerprint. No file names, no personal information.
+
+
+## v0.3 additions
+
+Preferences and appearance are stored locally. With several receivers the connection service sees each device's name and your approve/decline decision, never files. Local mode uses no service. Notifications, wake lock and the app badge are local browser features. Exports contain only names, sizes, times and measured speeds.

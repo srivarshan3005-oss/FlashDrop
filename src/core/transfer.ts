@@ -1,7 +1,8 @@
 import { sha256 } from '@noble/hashes/sha2.js';
-import { DEFAULT_CHUNK, parseMsg, PROTOCOL_VERSION, ProtocolError, type Channel, type FileMeta, type Msg } from './protocol';
+import { DEFAULT_CHUNK, MAX_TEXT_CHARS, parseMsg, PROTOCOL_VERSION, ProtocolError, type Channel, type FileMeta, type Msg } from './protocol';
 import type { FileWriter, Sink } from './sink';
 import { SpeedMeter, toHex } from './format';
+import { ChunkTuner, RateLimiter, Samples } from './tuner';
 
 export type TransferState =
   | 'awaiting-approval'
@@ -17,6 +18,8 @@ export interface FileProgress {
   bytes: number;
   status: 'queued' | 'active' | 'verifying' | 'done' | 'failed';
   error?: string;
+  /** SHA-256 (hex) of the file as computed by this device, set once the file was fully read/received */
+  sha256?: string;
 }
 
 export interface Progress {
@@ -29,6 +32,27 @@ export interface Progress {
   error?: string;
   /** true if the peer asked us to pause, as opposed to the local user */
   pausedByPeer: boolean;
+  /** highest measured rate so far, bytes per second */
+  peak: number;
+  /** recent rate samples (about every 500 ms) for the speed graph */
+  samples: number[];
+  /** last measured data-channel round trip, ms */
+  rtt: number | null;
+  /** chunk size currently in use (sender), bytes */
+  chunk: number;
+}
+
+export interface SenderOptions {
+  chunk?: number;
+  highWater?: number;
+  /** bytes per second; 0 or undefined = unlimited */
+  rateLimit?: number;
+  /** read the next slice while the previous one drains (default true) */
+  readAhead?: boolean;
+  /** let the tuner pick chunk and buffer size from measured throughput */
+  adaptive?: boolean;
+  /** the data channel's negotiated maximum message size; chunks never exceed it */
+  maxMessageSize?: number;
 }
 
 export interface SendItem {
@@ -52,13 +76,69 @@ abstract class Base {
   protected bytes = 0;
   protected error?: string;
   protected pausedByPeer = false;
+  protected samples = new Samples(120);
+  protected peak = 0;
+  protected lastSample = 0;
+  protected chunkNow = 0;
+  private pingN = 0;
+  private textIn = 0;
+  rtt: number | null = null;
   onProgress: ((p: Progress) => void) | null = null;
+  /** A short text message arrived from the other device (limited to 50 per connection). */
+  onText: ((text: string) => void) | null = null;
+  /** The other device announced its name (used where there is no signaling service to carry it). */
+  onHello: ((name: string) => void) | null = null;
 
   constructor(protected ch: Channel, initial: TransferState) {
     this.state = initial;
   }
   snapshot(): Progress {
-    return { state: this.state, bytes: this.bytes, total: this.total, rate: this.state === 'transferring' ? this.speed.rate() : 0, files: this.files, error: this.error, pausedByPeer: this.pausedByPeer };
+    return {
+      state: this.state, bytes: this.bytes, total: this.total, rate: this.state === 'transferring' ? this.speed.rate() : 0, files: this.files, error: this.error, pausedByPeer: this.pausedByPeer,
+      peak: this.peak, samples: [...this.samples.values], rtt: this.rtt, chunk: this.chunkNow,
+    };
+  }
+  protected sample() {
+    const now = performance.now();
+    const r = this.speed.rate();
+    if (r > this.peak) this.peak = r;
+    if (now - this.lastSample >= 500) {
+      this.lastSample = now;
+      this.samples.push(r);
+    }
+  }
+  /** Measure the data-channel round trip. The answer arrives in `rtt` and through onProgress. */
+  pingPeer() {
+    this.sendMsg({ t: 'ping', n: ++this.pingN, ts: performance.now() });
+  }
+  /** Send a short text message (links, snippets) over the direct channel. Returns false when it was not sent. */
+  sendText(text: string): boolean {
+    if (!text || text.length > MAX_TEXT_CHARS || this.ch.readyState !== 'open') return false;
+    this.sendMsg({ t: 'text', id: newId(), text });
+    return true;
+  }
+  sendHello(name: string) {
+    this.sendMsg({ t: 'hello', v: PROTOCOL_VERSION, name });
+  }
+  /** Handles messages that do not depend on transfer state. Returns true when handled. */
+  protected common(m: Msg): boolean {
+    switch (m.t) {
+      case 'hello':
+        this.onHello?.(m.name);
+        return false; // the receiver still checks the version
+      case 'ping':
+        this.sendMsg({ t: 'pong', n: m.n, ts: m.ts });
+        return true;
+      case 'pong':
+        this.rtt = Math.max(0, Math.round(performance.now() - m.ts));
+        this.emit();
+        return true;
+      case 'text':
+        if (++this.textIn <= 50) this.onText?.(m.text);
+        return true;
+      default:
+        return false;
+    }
   }
   protected emit() {
     this.onProgress?.(this.snapshot());
@@ -87,9 +167,28 @@ export class Sender extends Base {
   private finished: (() => void) | null = null;
   private sent = 0;
   readonly id = newId();
+  private chunk: number;
+  private highWater: number;
+  private cap = Infinity;
+  private limiter: RateLimiter | null = null;
+  private tuner: ChunkTuner | null = null;
+  private readAhead: boolean;
+  private lastTick = 0;
+  private maxMsg = Infinity;
 
-  constructor(ch: Channel, private items: SendItem[], private chunk = DEFAULT_CHUNK) {
+  constructor(ch: Channel, private items: SendItem[], o: number | SenderOptions = DEFAULT_CHUNK) {
     super(ch, 'awaiting-approval');
+    const opt: SenderOptions = typeof o === 'number' ? { chunk: o } : o;
+    if (opt.maxMessageSize && opt.maxMessageSize > 0) this.maxMsg = Math.max(1024, opt.maxMessageSize);
+    this.chunk = Math.min(opt.chunk ?? DEFAULT_CHUNK, this.maxMsg);
+    this.highWater = opt.highWater ?? HIGH_WATER;
+    this.readAhead = opt.readAhead !== false;
+    if (opt.rateLimit && opt.rateLimit > 0) this.limiter = new RateLimiter(opt.rateLimit);
+    else if (opt.adaptive) {
+      this.tuner = new ChunkTuner(this.chunk);
+      if (Number.isFinite(this.maxMsg)) this.tuner.setCeiling(this.maxMsg);
+    }
+    this.chunkNow = this.chunk;
     this.files = items.map((it, i) => ({
       meta: { id: i, name: it.path[it.path.length - 1], path: it.path, size: it.file.size, type: it.file.type || 'application/octet-stream' },
       bytes: 0,
@@ -98,8 +197,44 @@ export class Sender extends Base {
     this.total = items.reduce((a, b) => a + b.file.size, 0);
     ch.onmessage = (ev) => this.onMessage(ev.data);
     ch.onclose = () => this.onClosed();
-    this.ch.bufferedAmountLowThreshold = HIGH_WATER / 2;
+    this.ch.bufferedAmountLowThreshold = this.highWater / 2;
     this.ch.onbufferedamountlow = () => this.poke();
+  }
+
+  private applyHighWater(v: number) {
+    this.highWater = Math.max(64 * 1024, Math.min(v, this.cap));
+    this.ch.bufferedAmountLowThreshold = this.highWater / 2;
+    this.poke();
+  }
+  /** Used by the multi-receiver hub: caps this sender's in-flight bytes so slow receivers cannot exhaust memory. */
+  setHighWaterCap(cap: number) {
+    this.cap = cap;
+    this.applyHighWater(this.highWater);
+  }
+  /** Change (or remove, with 0) the bandwidth limit while sending. */
+  setRateLimit(bytesPerSec: number) {
+    if (bytesPerSec > 0) {
+      if (this.limiter) this.limiter.setRate(bytesPerSec);
+      else this.limiter = new RateLimiter(bytesPerSec);
+      this.tuner = null;
+    } else this.limiter = null;
+  }
+  /** Send one message; if the channel refuses it as too large, remember the lower limit and send it in smaller pieces. */
+  private sendBuf(buf: ArrayBuffer): void {
+    try {
+      this.ch.send(buf);
+    } catch (e) {
+      if (buf.byteLength <= 16 * 1024) throw e;
+      const half = Math.max(16 * 1024, buf.byteLength >> 1);
+      this.maxMsg = Math.min(this.maxMsg, half);
+      this.chunk = Math.min(this.chunk, this.maxMsg);
+      this.chunkNow = this.chunk;
+      this.tuner?.setCeiling(this.maxMsg);
+      for (let o = 0; o < buf.byteLength; o += half) this.sendBuf(buf.slice(o, Math.min(o + half, buf.byteLength)));
+    }
+  }
+  get inFlightLimit() {
+    return this.highWater;
   }
 
   /** Send the offer and wait for the receiver's decision. Resolves with the final state. */
@@ -152,6 +287,7 @@ export class Sender extends Base {
     } catch {
       return; // ignore garbage from the peer
     }
+    if (this.common(m)) return;
     switch (m.t) {
       case 'accept':
         if (this.state === 'awaiting-approval') {
@@ -213,7 +349,7 @@ export class Sender extends Base {
     }
   }
   private async drain() {
-    while (this.ch.bufferedAmount > HIGH_WATER && !this.cancelled && !this.isFinal() && this.ch.readyState === 'open') {
+    while (this.ch.bufferedAmount > this.highWater && !this.cancelled && !this.isFinal() && this.ch.readyState === 'open') {
       await new Promise<void>((r) => (this.wake = r));
     }
   }
@@ -222,27 +358,53 @@ export class Sender extends Base {
   }
 
   private async run() {
+    this.lastTick = performance.now();
     for (let i = 0; i < this.items.length; i++) {
       const { file } = this.items[i];
       const fp = this.files[i];
       fp.status = 'active';
       this.sendMsg({ t: 'file-start', id: i });
       const hash = sha256.create();
-      for (let off = 0; off < file.size; off += this.chunk) {
+      let pos = 0;
+      // Slices are read ahead (at most one in addition to the one being sent) so disk reads overlap network sends.
+      const start = (): { len: number; data: Promise<ArrayBuffer> } | null => {
+        if (pos >= file.size) return null;
+        const len = Math.min(this.chunk, file.size - pos);
+        const data = file.slice(pos, pos + len).arrayBuffer();
+        pos += len;
+        return { len, data };
+      };
+      let cur = start();
+      while (cur) {
+        const nxt = this.readAhead ? start() : null;
         await this.waitWhilePaused();
         await this.drain();
         if (this.cancelled || this.isFinal()) return;
-        const buf = await file.slice(off, Math.min(off + this.chunk, file.size)).arrayBuffer();
+        await this.limiter?.take(cur.len);
+        const buf = await cur.data;
         hash.update(new Uint8Array(buf));
-        this.ch.send(buf);
+        this.sendBuf(buf);
         this.sent += buf.byteLength;
         fp.bytes += buf.byteLength;
         this.bytes = this.delivered();
         this.speed.add(this.bytes);
+        this.sample();
+        if (this.tuner) {
+          const now = performance.now();
+          const cfg = this.tuner.observe(buf.byteLength, now - this.lastTick);
+          this.lastTick = now;
+          if (cfg) {
+            this.chunk = Math.min(cfg.chunk, this.maxMsg);
+            this.chunkNow = this.chunk;
+            this.applyHighWater(cfg.highWater);
+          }
+        }
         this.emit();
+        cur = nxt ?? start();
       }
+      fp.sha256 = toHex(hash.digest());
       fp.status = 'verifying';
-      this.sendMsg({ t: 'file-end', id: i, sha256: toHex(hash.digest()) });
+      this.sendMsg({ t: 'file-end', id: i, sha256: fp.sha256 });
     }
     this.sendMsg({ t: 'done' });
     this.checkAllResults();
@@ -384,6 +546,7 @@ export class Receiver extends Base {
     this.bytes += chunk.byteLength;
     this.files[this.cur].bytes = this.curBytes;
     this.speed.add(this.bytes);
+    this.sample();
     this.emit();
   }
 
@@ -398,6 +561,7 @@ export class Receiver extends Base {
       }
       return;
     }
+    if (this.common(m)) return;
     switch (m.t) {
       case 'hello':
         if (m.v !== PROTOCOL_VERSION) this.fail('The other device runs an incompatible FlashDrop version.');
@@ -450,6 +614,7 @@ export class Receiver extends Base {
         fp.status = 'verifying';
         this.emit();
         const actual = toHex(this.hash.digest());
+        fp.sha256 = actual;
         const w = this.writer;
         this.writer = null;
         if (this.curBytes !== meta.size || actual !== m.sha256) {

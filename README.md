@@ -27,17 +27,34 @@ Static PWA on GitHub Pages + a tiny Cloudflare Worker (Durable Objects, free pla
 ## Quick start (development)
 
 ```powershell
-npm ci
-npm ci --prefix worker
-# terminal 1: signaling Worker on http://127.0.0.1:8787
-npm --prefix worker run dev
-# terminal 2: app (point it at the local Worker)
-"VITE_SIGNALING_URL=http://127.0.0.1:8787" | Out-File -Encoding ascii .env.local
-npm run dev          # http://localhost:5173/FlashDrop/
+.\scripts\check-environment.ps1
+.\scripts\setup.ps1          # installs the app and the Worker
+.\scripts\run.ps1            # http://localhost:5173/FlashDrop/  (Local mode needs nothing else)
+# Online / Global Direct / several receivers need a signaling Worker, locally:
+#   terminal 1: npm --prefix worker run dev      (http://127.0.0.1:8787)
+#   terminal 2: $env:VITE_SIGNALING_URL = 'http://127.0.0.1:8787'; .\scripts\run.ps1
 ```
+Without PowerShell: `npm ci`, `npm ci --prefix worker`, `npm run dev`. Details: [INSTALLATION.md](INSTALLATION.md).
 
-Checks: `npm run typecheck`, `npm run lint`, `npm test`, `npm --prefix worker test`, `npx playwright install chromium`, `npm run test:e2e`.
+Checks: `.\scripts\test.ps1 -Worker -E2E`, or `npm run typecheck`, `npm run lint`, `npm test`, `npm run test:worker`, `npx playwright install chromium`, `npm run test:e2e`.
 
 Docs: [ARCHITECTURE](ARCHITECTURE.md) · [PAIRING](PAIRING.md) · [WEBRTC](WEBRTC.md) · [SECURITY](SECURITY.md) · [PRIVACY](PRIVACY.md) · [DEPLOYMENT](DEPLOYMENT.md) · [TESTING](TESTING.md) · [TROUBLESHOOTING](TROUBLESHOOTING.md) · [Network report](docs/NETWORK-COMPATIBILITY.md) · [Test report](docs/TEST-REPORT.md) · [INSTALLATION](INSTALLATION.md) · [CONTRIBUTING](CONTRIBUTING.md) · [DEVELOPMENT](DEVELOPMENT.md) · [PWA](PWA.md)
 
 MIT licensed.
+
+
+## Version 0.3 additions (see [FEATURES.md](FEATURES.md))
+
+- **Three modes:** Online (as before), **Global Direct** (internet, strictly direct, no relay, no fallback), **Local** (same network, no internet, two codes).
+- **Several receivers with one QR code**, each approved individually, each with its own progress. Needs the updated Worker (see [DEPLOYMENT.md](DEPLOYMENT.md)); until you deploy it, the app says so instead of failing silently.
+- Adaptive speed tuning, read-ahead, bandwidth limit, live graph, latency, per-file SHA-256, text messages, queue, previews, paste-to-send, history export, command palette (Ctrl/Cmd+K).
+- Redesigned UI: six layouts, theme editor, fonts, floating windows. See [FEATURES.md](FEATURES.md).
+- Honest numbers: see [TRANSFER-PERFORMANCE.md](TRANSFER-PERFORMANCE.md). The 1,000 GB in 5 seconds target is **not** achieved and is not achievable on ordinary hardware or networks.
+- Verified in real Chromium (Playwright) on one machine over loopback, and with real WebRTC in Node. **Not tested** on physical devices, real NATs, two separate networks, Safari or Firefox. Test on your own devices before relying on it. See [TESTING.md](TESTING.md).
+
+## Release notes: final repair release
+
+- **Fixed:** the unstyled page in `npm run dev` (Vite's injected styles were blocked by the strict CSP; the dev server now uses a per-start nonce, production is unchanged and has no `unsafe-inline`); the PowerShell environment check that returned a false failure; the PWA install flow (user-initiated, handles installed, iOS and unsupported browsers); a dark-theme navigation contrast flake; an unbounded request body read in the Worker.
+- **Corrected:** the long-failing "receiver closes mid-transfer" browser test was a test-budget defect, not an app bug. The sender reports the loss about 30 seconds after the receiver disappears.
+- **Added:** tests for retry, queue, preview, storage hint, wake lock, notifications, invite sharing, paste-to-send, the throughput dashboard, install behaviour, CSP and rendering of every screen in all six layouts. Dev dependencies now audit clean.
+- **Still not verified:** Windows 11 and Windows PowerShell 5.1, Firefox, Safari, phones, real networks and NATs, the deployed Worker. See [docs/TEST-REPORT.md](docs/TEST-REPORT.md).

@@ -9,33 +9,22 @@ Two parts: the **static app** (GitHub Pages, existing workflow) and the **signal
 
 ## 1. Get the changes onto a branch (no force-push, history preserved)
 
-The ZIP contains `FlashDrop.bundle`, a Git bundle with the branch `feature/one-scan-signaling` on top of the previous `main`.
+This ZIP is a complete snapshot of the project; it contains no Git history. Nothing in it deploys or pushes anything. Put it on a new branch of your existing clone:
 
 ```powershell
 cd $HOME\Documents
 git clone https://github.com/srivarshan3005-oss/FlashDrop.git   # skip if you already have a clone
 cd FlashDrop
-git fetch C:\path\to\FlashDrop.bundle feature/one-scan-signaling:feature/one-scan-signaling
-git switch feature/one-scan-signaling
-git log --oneline -5
-```
-
-**If `git fetch` says `Repository lacks these prerequisite commits`**: the bundle only contains the new commits and needs the previous `main` (commit `36a8378`) to be in your clone. Your clone's `main` is probably at a different commit. Nothing is lost. Use the `source/` folder instead (no force-push, history kept):
-
-```powershell
-cd $HOME\Documents\FlashDrop
-git fetch origin
 git switch main
 git pull --ff-only
-git switch -c feature/one-scan-signaling
-# Replace the tracked files with the delivered snapshot, keeping .git:
-robocopy C:\path\to\FlashDrop-COMPLETE-FINAL\source . /E /XD node_modules dist dist-e2e .git .wrangler test-results
-git add -A
-git status          # review the list; it must not contain .env, tokens or node_modules
-git commit -m "One-scan pairing with automatic return signaling (Cloudflare Worker)"
+git switch -c repair/final-release
+# Copy the extracted ZIP over the clone, keeping .git:
+robocopy "C:\path\to\extracted\FlashDrop" . /E /XD node_modules dist dist-e2e .git .wrangler test-results
+git status          # review it; it must not contain .env, tokens or node_modules
+git diff --stat
 ```
 
-`robocopy` exit codes 0-7 mean success. It does not delete files that exist only in your clone, so check `git status` for anything unexpected before committing.
+`robocopy` exit codes 0-7 mean success. It does not delete files that exist only in your clone, so check `git status` for anything unexpected. Commit and push only when you are satisfied; that step is yours.
 
 ## 2. Install and verify locally
 
@@ -115,3 +104,15 @@ To switch TURN off at any time: `npx wrangler secret delete TURN_API_TOKEN`.
 ## Rollback
 
 Worker: `npx wrangler rollback` (or redeploy an earlier commit). App: revert the merge commit on `main` with `git revert -m 1 <merge-sha>` (a new commit, history preserved).
+
+
+## Update for multi-receiver lobbies (v0.3): Worker checklist
+
+Nothing here was done for you. `wrangler deploy --dry-run` was run and accepted the bundle and bindings; the migration itself was **never applied** anywhere.
+
+1. **What changes:** a new Durable Object class `LobbyRoom`, a `LOBBY` binding, new routes under `/v1/lobbies`, and migration tag `v2` (`new_sqlite_classes: ["LobbyRoom"]`) after your existing `v1`. Existing `SessionRoom` and `Limiter` classes, their data, and all existing routes are unchanged. SQLite-backed classes are the only kind the Workers Free plan allows, which is what this uses.
+2. **Deploy the Worker first, then the app.** `cd worker`, `npx wrangler login` if needed, `npx wrangler deploy --dry-run` (check), then `npx wrangler deploy`. An old Worker with the new app keeps one-to-one transfers working and shows a clear "service does not support several receivers" message; a new Worker with the old app is also fine.
+3. **Variables** (optional, in `wrangler.jsonc` `vars`): `LOBBY_TTL_SECONDS` (default 900), `MAX_LOBBY_RECEIVERS` (default 8, maximum 16). Existing `ALLOWED_ORIGINS` already covers lobby requests; no new secret is needed, and TURN settings are untouched.
+4. **Free-plan load:** each waiting receiver polls once every 1.5 s for up to 4 minutes (about 160 requests), Creating a lobby and each join request also count against the existing per-IP and daily session limits; the polls do not, but they do count toward Cloudflare's request quota. Plan for that against the 100,000 requests per day free quota.
+5. **Rollback:** a Durable Object migration is not something this project tested rolling back. Check Cloudflare's current documentation before using `wrangler rollback` across the `v2` migration; leaving `LobbyRoom` deployed but unused is harmless.
+6. Optional variables for Global Direct: none. It uses the same Worker routes as Online mode and never asks for TURN credentials.

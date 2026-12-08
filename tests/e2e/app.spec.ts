@@ -99,6 +99,9 @@ for (const theme of ['light', 'dark'] as const) {
   test(`accessibility (axe) – ${theme} theme`, async ({ page }) => {
     await page.goto('./#/settings');
     await page.locator('#set-theme').selectOption(theme);
+    // The app applies a theme change on the next frame and fades colours over 150 ms; axe must sample settled colours.
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await page.evaluate(() => Promise.all(document.getAnimations().filter((a) => 'transitionProperty' in a).map((a) => a.finished.catch(() => undefined))));
     for (const r of ['', 'send', 'receive', 'pair', 'history', 'settings', 'privacy', 'help', 'about']) {
       await page.goto(`./#/${r}`);
       await expect(page.locator('h1').first()).toBeVisible();

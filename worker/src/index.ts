@@ -15,6 +15,11 @@ import {
 export interface Env {
   SESSION: DurableObjectNamespace<SessionRoom>;
   LIMITER: DurableObjectNamespace<Limiter>;
+  LOBBY: DurableObjectNamespace<LobbyRoom>;
+  /** How long a multi-receiver lobby (one QR, many receivers) stays open. Default 900. */
+  LOBBY_TTL_SECONDS?: string;
+  /** Most receivers one lobby may admit (1 to 16). Default 8. */
+  MAX_LOBBY_RECEIVERS?: string;
   /** Comma-separated list of origins allowed to use the API (e.g. https://user.github.io). */
   ALLOWED_ORIGINS: string;
   /** "true" only for local tests with non-browser clients that send no Origin header. */
@@ -61,6 +66,35 @@ async function ipHash(req: Request): Promise<string> {
   return (await sha256Hex(req.headers.get('CF-Connecting-IP') ?? 'unknown')).slice(0, 32);
 }
 
+const MAX_JSON_BODY_BYTES = 2000;
+
+/** Reads a request body of at most `max` bytes. Returns null when it is larger (declared or actually streamed). */
+async function readSmallBody(req: Request, max: number): Promise<string | null> {
+  const declared = Number(req.headers.get('Content-Length'));
+  if (Number.isFinite(declared) && declared > max) return null;
+  if (!req.body) return '';
+  const reader = req.body.getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    parts.push(value);
+  }
+  const all = new Uint8Array(total);
+  let o = 0;
+  for (const p of parts) {
+    all.set(p, o);
+    o += p.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
 async function route(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const { ok, origin } = originOk(req, env);
@@ -103,6 +137,57 @@ async function route(req: Request, env: Env): Promise<Response> {
     const fwd = new Request(req);
     fwd.headers.set('X-FD-IP', await ipHash(req));
     return env.SESSION.get(id).fetch(fwd);
+  }
+  /* ---- multi-receiver lobbies: one QR, each receiver is approved individually and gets its own two-party session */
+  if (url.pathname === '/v1/lobbies' && req.method === 'POST') {
+    const lim = env.LIMITER.get(env.LIMITER.idFromName('global'));
+    const r = await lim.check('session', await ipHash(req));
+    if (!r.ok) return json({ error: r.reason === 'daily' ? 'service-busy' : 'rate-limited', retryAfter: r.retryAfter }, 429, { ...h, 'Retry-After': String(r.retryAfter) });
+    const id = env.LOBBY.newUniqueId();
+    const senderToken = newToken();
+    const joinToken = newToken();
+    const now = Date.now();
+    const ttl = num(env.LOBBY_TTL_SECONDS, 900) * 1000;
+    const max = Math.max(1, Math.min(16, Math.floor(num(env.MAX_LOBBY_RECEIVERS, 8))));
+    await env.LOBBY.get(id).init({ createdAt: now, expiresAt: now + ttl, senderHash: await sha256Hex(senderToken), joinHash: await sha256Hex(joinToken), max, approved: 0, claims: {} });
+    return json({ id: toB64Url(hexToBytes(id.toString())), senderToken, joinToken, ttlMs: ttl, max }, 201, h);
+  }
+
+  const lm = /^\/v1\/lobbies\/([A-Za-z0-9_-]{43})\/(ws|claims)$/.exec(url.pathname) ?? /^\/v1\/lobbies\/([A-Za-z0-9_-]{43})\/claims\/([A-Za-z0-9_-]{22})\/poll$/.exec(url.pathname);
+  if (lm) {
+    const bytes = fromB64Url(lm[1]);
+    if (!bytes || bytes.length !== 32) return json({ error: 'not-found' }, 404, h);
+    let lid: DurableObjectId;
+    try {
+      lid = env.LOBBY.idFromString(bytesToHex(bytes));
+    } catch {
+      return json({ error: 'not-found' }, 404, h);
+    }
+    const stub = env.LOBBY.get(lid);
+    if (lm[2] === 'ws' && req.method === 'GET') {
+      const fwd = new Request(req);
+      fwd.headers.set('X-FD-IP', await ipHash(req));
+      return stub.fetch(fwd);
+    }
+    if (req.method !== 'POST') return json({ error: 'not-found' }, 404, h);
+    // Bounded read: a declared or streamed body over the limit is refused without buffering it all (resource exhaustion).
+    const text = await readSmallBody(req, MAX_JSON_BODY_BYTES);
+    if (text === null) return json({ error: 'too-large' }, 413, h);
+    let body: Record<string, unknown>;
+    try {
+      body = JSON.parse(text || '{}') as Record<string, unknown>;
+    } catch {
+      return json({ error: 'bad-request' }, 400, h);
+    }
+    if (lm[2] === 'claims') {
+      const lim = env.LIMITER.get(env.LIMITER.idFromName('global'));
+      const r = await lim.check('session', await ipHash(req));
+      if (!r.ok) return json({ error: 'rate-limited', retryAfter: r.retryAfter }, 429, { ...h, 'Retry-After': String(r.retryAfter) });
+      const out = await stub.claim(typeof body.token === 'string' ? body.token : '', typeof body.name === 'string' ? body.name : '');
+      return json(out.ok ? { claimId: out.claimId, pollToken: out.pollToken } : { error: out.error }, out.ok ? 201 : out.error === 'not-found' || out.error === 'expired' ? 404 : out.error === 'full' ? 409 : 403, h);
+    }
+    const out = await stub.poll(lm[2], typeof body.pollToken === 'string' ? body.pollToken : '');
+    return json(out, out.status === 'gone' ? 404 : 200, h);
   }
   return json({ error: 'not-found' }, 404, h);
 }
@@ -311,6 +396,185 @@ export class SessionRoom extends DurableObject<Env> {
     }
     this.cache = null;
     await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+  }
+}
+
+/* ------------------------------------------------------------------ multi-receiver lobby */
+
+interface ClaimRecord {
+  name: string;
+  pollHash: string;
+  status: 'pending' | 'approved' | 'rejected';
+  sessionId?: string;
+  joinToken?: string;
+  polls: number;
+}
+interface LobbyRecord {
+  createdAt: number;
+  expiresAt: number;
+  senderHash: string;
+  joinHash: string;
+  max: number;
+  approved: number;
+  claims: Record<string, ClaimRecord>;
+}
+type ClaimOutcome = { ok: true; claimId: string; pollToken: string } | { ok: false; error: 'not-found' | 'expired' | 'unauthorized' | 'full' | 'busy' };
+type PollOutcome = { status: 'pending' | 'rejected' | 'gone' } | { status: 'approved'; sessionId: string; joinToken: string };
+
+/**
+ * One lobby = one QR code scanned by several receivers. It only carries join requests (a device name) and decisions.
+ * Approving a request creates an ordinary SessionRoom for that receiver, so everything after that is the proven
+ * two-party flow. File contents never reach this object.
+ */
+export class LobbyRoom extends DurableObject<Env> {
+  private cache: LobbyRecord | null | undefined;
+
+  async init(rec: LobbyRecord): Promise<void> {
+    this.cache = rec;
+    await this.ctx.storage.put('l', rec);
+    await this.ctx.storage.setAlarm(rec.expiresAt);
+  }
+  private async rec(): Promise<LobbyRecord | null> {
+    if (this.cache === undefined) this.cache = (await this.ctx.storage.get<LobbyRecord>('l')) ?? null;
+    return this.cache;
+  }
+  private async save(rec: LobbyRecord) {
+    this.cache = rec;
+    await this.ctx.storage.put('l', rec);
+  }
+  private live(rec: LobbyRecord | null): rec is LobbyRecord {
+    return !!rec && Date.now() < rec.expiresAt;
+  }
+  private senderSocket(): WebSocket | undefined {
+    return this.ctx.getWebSockets().find((w) => (w.deserializeAttachment() as { auth?: boolean } | null)?.auth === true && w.readyState === WebSocket.READY_STATE_OPEN);
+  }
+  private send(ws: WebSocket | undefined, msg: unknown) {
+    try {
+      ws?.send(JSON.stringify(msg));
+    } catch {
+      /* closed */
+    }
+  }
+
+  async claim(token: string, rawName: string): Promise<ClaimOutcome> {
+    const rec = await this.rec();
+    if (!rec) return { ok: false, error: 'not-found' };
+    if (!this.live(rec)) return { ok: false, error: 'expired' };
+    if (!/^[A-Za-z0-9_-]{16,64}$/.test(token) || !safeEqual(await sha256Hex(token), rec.joinHash)) return { ok: false, error: 'unauthorized' };
+    const pending = Object.values(rec.claims).filter((c) => c.status === 'pending').length;
+    if (rec.approved >= rec.max) return { ok: false, error: 'full' };
+    if (pending >= 32 || Object.keys(rec.claims).length >= 64) return { ok: false, error: 'busy' };
+    const claimId = newToken();
+    const pollToken = newToken();
+    // eslint-disable-next-line no-control-regex
+    const name = rawName.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, 60) || 'Unknown device';
+    rec.claims[claimId] = { name, pollHash: await sha256Hex(pollToken), status: 'pending', polls: 0 };
+    await this.save(rec);
+    this.send(this.senderSocket(), { t: 'claim', claimId, name });
+    return { ok: true, claimId, pollToken };
+  }
+
+  async poll(claimId: string, pollToken: string): Promise<PollOutcome> {
+    const rec = await this.rec();
+    if (!this.live(rec)) return { status: 'gone' };
+    const c = rec.claims[claimId];
+    if (!c || !safeEqual(await sha256Hex(pollToken), c.pollHash)) return { status: 'gone' };
+    if (++c.polls > 400) return { status: 'gone' };
+    await this.save(rec);
+    if (c.status === 'approved' && c.sessionId && c.joinToken) return { status: 'approved', sessionId: c.sessionId, joinToken: c.joinToken };
+    return { status: c.status === 'rejected' ? 'rejected' : 'pending' };
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    if (request.headers.get('Upgrade') !== 'websocket') return new Response('Expected a WebSocket', { status: 426 });
+    if (!this.live(await this.rec())) return json({ error: 'not-found' }, 404);
+    if (this.ctx.getWebSockets().length >= 4) return json({ error: 'too-many-connections' }, 429);
+    const pair = new WebSocketPair();
+    const [client, server] = [pair[0], pair[1]];
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ auth: false, n: 0 });
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer): Promise<void> {
+    const att = (ws.deserializeAttachment() as { auth: boolean; n: number } | null) ?? { auth: false, n: 0 };
+    att.n++;
+    if (att.n > 300) return void ws.close(4008, 'rate-limited');
+    ws.serializeAttachment(att);
+    if (typeof data !== 'string' || data.length > 2000) return void ws.close(4003, 'bad-message');
+    let m: Record<string, unknown>;
+    try {
+      m = JSON.parse(data) as Record<string, unknown>;
+    } catch {
+      return void ws.close(4003, 'bad-message');
+    }
+    const rec = await this.rec();
+    if (!this.live(rec)) {
+      this.send(ws, { t: 'error', code: 'expired' });
+      return void ws.close(4001, 'expired');
+    }
+    if (m.t === 'auth') {
+      if (att.auth) return;
+      if (typeof m.token !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(m.token) || !safeEqual(await sha256Hex(m.token), rec.senderHash)) {
+        this.send(ws, { t: 'error', code: 'unauthorized' });
+        return void ws.close(4003, 'unauthorized');
+      }
+      for (const other of this.ctx.getWebSockets()) {
+        if (other !== ws && (other.deserializeAttachment() as { auth?: boolean } | null)?.auth) other.close(4009, 'replaced');
+      }
+      att.auth = true;
+      ws.serializeAttachment(att);
+      this.send(ws, { t: 'ready', expiresAt: rec.expiresAt, serverTime: Date.now(), max: rec.max });
+      for (const [claimId, c] of Object.entries(rec.claims)) if (c.status === 'pending') this.send(ws, { t: 'claim', claimId, name: c.name });
+      return;
+    }
+    if (!att.auth) return void ws.close(4003, 'unauthorized');
+    const claimId = typeof m.claimId === 'string' ? m.claimId : '';
+    const c = rec.claims[claimId];
+    if (!c || c.status !== 'pending') return this.send(ws, { t: 'claim-gone', claimId });
+    if (m.t === 'reject') {
+      c.status = 'rejected';
+      await this.save(rec);
+      return;
+    }
+    if (m.t === 'approve') {
+      if (rec.approved >= rec.max) {
+        c.status = 'rejected';
+        await this.save(rec);
+        return this.send(ws, { t: 'claim-gone', claimId });
+      }
+      const now = Date.now();
+      const pending = num(this.env.PENDING_TTL_SECONDS, 300) * 1000;
+      const sid = this.env.SESSION.newUniqueId();
+      const senderToken = newToken();
+      const joinToken = newToken();
+      await this.env.SESSION.get(sid).init({ createdAt: now, expiresAt: now + pending, senderHash: await sha256Hex(senderToken), joinHash: await sha256Hex(joinToken), joined: false });
+      c.status = 'approved';
+      c.sessionId = toB64Url(hexToBytes(sid.toString()));
+      c.joinToken = joinToken;
+      rec.approved++;
+      await this.save(rec);
+      this.send(ws, { t: 'slot', claimId, ticket: { id: c.sessionId, senderToken, ttlMs: pending, turn: turnEnabled(this.env) } });
+    }
+  }
+
+  async webSocketClose(ws: WebSocket, code: number): Promise<void> {
+    try {
+      ws.close(code === 1005 || code === 1006 ? 1000 : code, 'closed');
+    } catch {
+      /* already closed */
+    }
+  }
+  async alarm(): Promise<void> {
+    for (const w of this.ctx.getWebSockets()) {
+      try {
+        w.close(4001, 'expired');
+      } catch {
+        /* ignore */
+      }
+    }
+    this.cache = null;
     await this.ctx.storage.deleteAll();
   }
 }
