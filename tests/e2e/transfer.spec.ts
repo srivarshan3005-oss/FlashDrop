@@ -273,10 +273,11 @@ test('daily service limit and rate limit produce clear, different messages', asy
   await a.page.route('**/v1/sessions', (r) => r.fulfill({ status: 429, contentType: 'application/json', body: JSON.stringify({ error: 'service-busy' }) }));
   await a.page.getByRole('button', { name: 'Create QR code' }).click();
   await expect(a.page.locator('#send-status')).toContainText('daily limit');
-  await a.page.getByRole('button', { name: 'Try again' }).click();
+  // The retry button starts a fresh session itself. Change the mock before clicking it;
+  // clicking "Create QR code" again would race/duplicate the retry instead of testing it.
   await a.page.unroute('**/v1/sessions');
   await a.page.route('**/v1/sessions', (r) => r.fulfill({ status: 429, contentType: 'application/json', body: JSON.stringify({ error: 'rate-limited' }) }));
-  await a.page.getByRole('button', { name: 'Create QR code' }).click();
+  await a.page.getByRole('button', { name: 'Try again' }).click();
   await expect(a.page.locator('#send-status')).toContainText('Too many connections');
   await a.ctx.close();
 });
