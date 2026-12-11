@@ -15,8 +15,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        env:
+          # This repository uses SHA-256 Git object IDs; initialize the checkout accordingly.
+          GIT_DEFAULT_HASH: sha256
         with:
-          # Fetch the branch/ref name instead of asking Git to fetch the raw event SHA.
           ref: ${{ github.ref }}
       - uses: actions/setup-node@v4
         with:
