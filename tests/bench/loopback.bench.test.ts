@@ -11,7 +11,8 @@ import { syntheticBlob } from '../../src/core/bench';
 import type { Channel } from '../../src/core/protocol';
 import type { Sink, FileWriter } from '../../src/core/sink';
 
-const sink: Sink = { kind: 'memory', maxBytes: Infinity, openFile: async (): Promise<FileWriter> => ({ write: async () => {}, close: async () => 'bench', abort: async () => {} }) } as unknown as Sink;
+let committed = 0;
+const sink: Sink = { kind: 'memory', maxBytes: Infinity, openFile: async (): Promise<FileWriter> => ({ write: async (c) => { committed += c.byteLength; }, close: async () => 'bench', abort: async () => {} }) } as unknown as Sink;
 
 async function connectedPair() {
   const a = new WeriftPC({ iceServers: [] }) as unknown as RTCPeerConnection;
@@ -41,6 +42,7 @@ describe('loopback benchmark (werift in Node)', () => {
         const s = new Sender(dcA as unknown as Channel, [{ file: syntheticBlob(size) as never, path: ['b.bin'] }], { chunk: 64 * 1024, adaptive, maxMessageSize: (dcA as unknown as { _pc?: unknown } & Record<string, unknown>) && (globalThis as unknown as { __max?: number }).__max });
         const r = new Receiver(dcB as unknown as Channel);
         r.onOffer = () => r.accept(sink);
+        committed = 0;
         global.gc?.();
         const cpu0 = process.cpuUsage();
         const t0 = performance.now();
@@ -48,7 +50,7 @@ describe('loopback benchmark (werift in Node)', () => {
         const ms = performance.now() - t0;
         const cpu = process.cpuUsage(cpu0);
         const snap = s.snapshot();
-        rows.push({ sizeMB: mb, adaptive, result: end, verified: end === 'completed' && snap.files.every((f) => f.status === 'done'), seconds: +(ms / 1000).toFixed(2), avgMBps: +(size / 1048576 / (ms / 1000)).toFixed(1), peakMBps: +(snap.peak / 1048576).toFixed(1), finalChunkKiB: snap.chunk / 1024, cpuSecondsBothPeers: +((cpu.user + cpu.system) / 1e6).toFixed(2), rssMB: Math.round(process.memoryUsage().rss / 1048576), heapMB: Math.round(process.memoryUsage().heapUsed / 1048576) });
+        rows.push({ sizeMB: mb, adaptive, result: end, verified: end === 'completed' && snap.files.every((f) => f.status === 'done') && committed === size, committedMB: +(committed / 1048576).toFixed(1), seconds: +(ms / 1000).toFixed(2), avgMBps: +(committed / 1048576 / (ms / 1000)).toFixed(1), peakMBps: +(snap.peak / 1048576).toFixed(1), finalChunkKiB: snap.chunk / 1024, cpuSecondsBothPeers: +((cpu.user + cpu.system) / 1e6).toFixed(2), rssMB: Math.round(process.memoryUsage().rss / 1048576), heapMB: Math.round(process.memoryUsage().heapUsed / 1048576) });
         close();
       }, 900_000);
     }

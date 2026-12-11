@@ -17,7 +17,7 @@ describe('Content-Security-Policy stays strict in every mode', () => {
     expect(csp).not.toBe('');
     expect(csp).not.toMatch(/unsafe-inline|unsafe-eval/);
     expect(directive(csp, 'style-src')).toBe("style-src 'self'");
-    expect(directive(csp, 'script-src')).toBe("script-src 'self'");
+    expect(directive(csp, 'script-src')).toBe("script-src 'self' 'wasm-unsafe-eval'");
     expect(csp).not.toMatch(/nonce-/);
     expect(html).not.toMatch(/<style[\s>]/i);
     expect(html).not.toMatch(/\sstyle=/i);
@@ -39,7 +39,7 @@ describe('Content-Security-Policy stays strict in every mode', () => {
       const style = directive(csp, 'style-src');
       expect(style).toMatch(/^style-src 'self' 'nonce-[A-Za-z0-9+/=]{16,}'$/);
       expect(csp).not.toMatch(/unsafe-inline|unsafe-eval/);
-      expect(directive(csp, 'script-src')).toBe("script-src 'self'");
+      expect(directive(csp, 'script-src')).toBe("script-src 'self' 'wasm-unsafe-eval'");
       const nonce = /'nonce-([^']+)'/.exec(style)![1];
       expect(html).toContain(`property="csp-nonce" nonce="${nonce}"`); // Vite reads this meta tag to stamp injected <style> elements
       const second = await server.transformIndexHtml('/FlashDrop/', raw);

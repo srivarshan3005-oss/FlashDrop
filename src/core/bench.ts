@@ -15,6 +15,8 @@ export interface BenchResult {
   avgBytesPerSec: number;
   peakBytesPerSec: number;
   verified: boolean;
+  /** bytes the receiver actually handed to its sink (not bytes the sender queued) */
+  committedBytes: number;
   chunk: number;
   heapMB: number | null;
 }
@@ -22,10 +24,29 @@ export interface BenchResult {
 class NullSink implements Sink {
   readonly kind = 'memory' as const;
   readonly maxBytes = Infinity;
+  committed = 0;
   async openFile(_meta: FileMeta): Promise<FileWriter> {
     void _meta;
-    return { write: async () => {}, close: async () => 'bench', abort: async () => {} };
+    return { write: async (c) => { this.committed += c.byteLength; }, close: async () => 'bench', abort: async () => {} };
   }
+}
+
+export interface TrialSummary {
+  trials: number;
+  medianBytesPerSec: number;
+  minBytesPerSec: number;
+  maxBytesPerSec: number;
+  /** (max - min) / median, as a fraction: how much the trials disagreed */
+  spread: number;
+}
+
+/** Median, range and spread of repeated trials. Report the median, not the best run. */
+export function summarizeTrials(rates: number[]): TrialSummary {
+  if (!rates.length) return { trials: 0, medianBytesPerSec: 0, minBytesPerSec: 0, maxBytesPerSec: 0, spread: 0 };
+  const v = [...rates].sort((a, b) => a - b);
+  const mid = v.length >> 1;
+  const median = v.length % 2 ? v[mid] : (v[mid - 1] + v[mid]) / 2;
+  return { trials: v.length, medianBytesPerSec: median, minBytesPerSec: v[0], maxBytesPerSec: v[v.length - 1], spread: median > 0 ? (v[v.length - 1] - v[0]) / median : 0 };
 }
 
 /** A blob-like source that produces zero-filled slices lazily, so large sizes need no memory. */
@@ -51,7 +72,8 @@ export async function runLoopbackBenchmark(opts: { sizeBytes: number; chunk?: nu
   const chunk = opts.chunk ?? 64 * 1024;
   const sender = new Sender(dcA as unknown as Channel, [{ file: syntheticBlob(opts.sizeBytes) as Blob & { name?: string; type: string; size: number }, path: ['benchmark.bin'] }], { chunk, adaptive: opts.adaptive ?? false, maxMessageSize: (a as unknown as { sctp?: { maxMessageSize?: number } }).sctp?.maxMessageSize });
   const receiver = new Receiver(dcB as unknown as Channel);
-  receiver.onOffer = () => receiver.accept(new NullSink());
+  const nullSink = new NullSink();
+  receiver.onOffer = () => receiver.accept(nullSink);
   sender.onProgress = (p) => opts.onProgress?.(p);
   const t0 = performance.now();
   const end = await sender.start();
@@ -60,7 +82,7 @@ export async function runLoopbackBenchmark(opts: { sizeBytes: number; chunk?: nu
   const heap = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize;
   dcA.close(); dcB.close(); a.close(); b.close();
   return {
-    label: 'loopback (same device)', bytes: opts.sizeBytes, elapsedMs, avgBytesPerSec: opts.sizeBytes / (elapsedMs / 1000), peakBytesPerSec: snap.peak,
-    verified: end === 'completed' && snap.files.every((f) => f.status === 'done'), chunk: snap.chunk, heapMB: heap ? Math.round(heap / 1048576) : null,
+    label: 'loopback (same device)', bytes: opts.sizeBytes, elapsedMs, avgBytesPerSec: nullSink.committed / (elapsedMs / 1000), peakBytesPerSec: snap.peak,
+    verified: end === 'completed' && snap.files.every((f) => f.status === 'done') && nullSink.committed === opts.sizeBytes, committedBytes: nullSink.committed, chunk: snap.chunk, heapMB: heap ? Math.round(heap / 1048576) : null,
   };
 }

@@ -3,12 +3,17 @@ import { h, icon, clear, toastAction } from './ui/dom';
 import type { Screen } from './ui/components';
 import { aboutScreen, diagnosticsScreen, helpScreen, historyDetailScreen, historyScreen, homeScreen, pairScreen, privacyScreen, receiveScreen, scanScreen, sendScreen, settingsScreen, themeScreen, toolsScreen, transferScreen } from './ui/screens';
 import { diagnosticsBody, liveBody } from './ui/screens2';
-import { state, subscribe, updateSettings } from './app/session';
+import { state, subscribe, suspendReceiving, updateSettings } from './app/session';
 import { syncEffects } from './app/effects';
 import { parseJoinHash, parseLobbyHash } from './core/signal-link';
 import { applyAppearance, current as appearance, LAYOUTS, updateAppearance } from './ui/appearance';
 import { createWindow } from './ui/windows';
 import { createInstallController } from './app/install';
+import { startupCleanup } from './app/recovery';
+import { startNativeBridge } from './app/native';
+import { installNativePickers } from './core/native-fs';
+import { recoverScreen } from './ui/recover';
+import { shareScreen } from './ui/share';
 import { openPalette, openShortcuts, type Command } from './ui/palette';
 
 const installer = createInstallController();
@@ -22,6 +27,8 @@ const NAV: [string, string, string][] = [
   ['/settings', 'Settings', 'settings'],
 ];
 const MORE: [string, string, string][] = [
+  ['/share', 'Share screen', 'link'],
+  ['/recover', 'Recovery', 'history'],
   ['/pair', 'Pair devices', 'link'],
   ['/tools', 'Tools', 'gauge'],
   ['/diagnostics', 'Diagnostics', 'activity'],
@@ -62,6 +69,8 @@ function route(): Screen {
     case 'transfer': return transferScreen();
     case 'history': return b ? historyDetailScreen(decodeURIComponent(b).slice(0, 64)) : historyScreen();
     case 'settings': return settingsScreen();
+    case 'recover': return recoverScreen();
+    case 'share': return shareScreen();
     case 'privacy': return privacyScreen();
     case 'help': return helpScreen();
     case 'about': return aboutScreen();
@@ -151,6 +160,10 @@ function applyTheme() {
 }
 
 function boot() {
+  void startupCleanup(state.settings).then((partial) => {
+    if (partial.length) toastAction(`${partial.length} unfinished transfer${partial.length === 1 ? '' : 's'} can be resumed.`, 'Review', () => { location.hash = '#/recover'; });
+  });
+  addEventListener('pagehide', () => suspendReceiving());
   applyTheme();
   applyAppearance(appearance.a);
   const app = document.getElementById('app')!;
@@ -171,6 +184,8 @@ function boot() {
     syncEffects();
   };
   subscribe(refresh);
+  installNativePickers();
+  startNativeBridge();
   setInterval(() => {
     if (diagWin.isOpen) diag.update();
     if (getComputedStyle(inspector).display !== 'none') inspDiag.update();

@@ -1,4 +1,56 @@
+# Current archive verification addendum — 2026-12-11
+
+This addendum records checks performed against the uploaded `FlashDrop-REVIEWED-UPDATED.zip` after the UI was changed to disable six-digit-only pairing. It supersedes no historical test results; those belong to earlier source snapshots.
+
+| Command / check | Result | Classification |
+|---|---|---|
+| ZIP CRC check (`ZipFile.testzip`) | Passed; 545 entries, 209 files | Archive integrity check |
+| SHA-256 of input archive | `d7e9584aeed538a5e567745124871726483f8c57272c020e738af3762b888dd6` | Cryptographic file hash |
+| `node --experimental-strip-types --test worker/test/codes.test.mjs` | 13 passed, 0 failed | Real Node `node:test`; tests code-book logic only |
+| `npm ci --no-audit --no-fund` | Timed out after 120 seconds; dependencies incomplete | Blocked install |
+| `node tools/offline-harness/run.mjs tests/unit/*.test.ts` | Blocked: configured `/opt/npm-tools/node_modules/esbuild` is absent | Harness could not start; no test result |
+| `npm run typecheck`, `npm run lint`, `npm test`, `npm run build`, `npm run test:e2e`, `npm run test:worker` | Not run successfully; required dependencies unavailable | Blocked / not verified |
+| Android, Tauri, iOS builds | Not run; Android SDK/Gradle wrapper and Rust/Xcode toolchains unavailable | Not verified |
+
+Source changes in this addendum's release: six-digit sender code generation was removed from the UI; six-digit receiver entry was removed; `joinWithPairingCode` now rejects all attempts; Playwright specs were changed to assert the disabled state. Those Playwright assertions are written but **not executed** because the Playwright package/browser runner was unavailable.
+
+No claim is made that the full project is complete, production-ready, or verified on Windows, Android, iOS, Linux, macOS, physical devices, or real networks.
+
+---
+
 # Test report
+
+## Latest revision: what was actually run (offline, no network)
+
+**Environment:** Linux sandbox, Node v22.23.5, 1 CPU, TypeScript 6.0.3, esbuild 0.28.2, Chromium headless shell present but no Playwright test runner. The npm registry was unreachable, so dependencies could **not** be installed. **No result below is from real Vitest, Vite, ESLint, Playwright, workerd, Windows or a physical device.**
+
+| Check | Command | Result |
+|---|---|---|
+| Clean install | `npm ci` | **BLOCKED** (no registry) |
+| Full app typecheck | `npm run typecheck` | **BLOCKED** (needs vite/vitest/qrcode packages). Substitute below. |
+| Source-only strict typecheck | `tsc -p` over `src` (TypeScript 6.0.3, ambient stubs for `@noble/hashes`, `qrcode`, `jsqr`, `*.css`, `import.meta.env`) | **0 errors, 43 files**, same before and after the fixes. Tests and Worker not covered. |
+| Worker typecheck / tests | `npm --prefix worker run typecheck` / `test` | **BLOCKED** (needs wrangler, workerd) |
+| ESLint | `npm run lint` | **BLOCKED** |
+| Unit tests (real Vitest) | `npm run test` | **BLOCKED** |
+| Unit tests (offline stand-in, **not Vitest**) | `node tools/offline-harness/run.mjs tests/unit/*.test.ts` | 28 files: 21 fully passing, 2 with harness-limit failures, 5 could not load. **254 passed, 6 failed, 0 skipped** (29 files; the 6 failures are the same stand-in limits). |
+| Production build | `npm run build` | **BLOCKED** (vite) |
+| Dependency audit | `npm audit` | **BLOCKED** (network) |
+| Playwright E2E | `npm run test:e2e` | **BLOCKED**; new `share.spec.ts` and `recovery.spec.ts` are written and type-checked against stubbed Playwright types only |
+| Mutation tests | `node tools/mutation/run.mjs` | **32 mutants, 32 killed, 0 survived, 0 invalid** (22 transfer/recovery/share, 8 code book, 2 client code handling) |
+| Worker code book (real Node, not a stand-in) | `cd worker && npm run test:codes` | **13 tests, 13 passed, 0 failed, 0 skipped** |
+| Worker integration (workerd) incl. 5 new code tests | `npm run test:worker` | **BLOCKED** (needs wrangler/workerd) |
+| Bounded memory (mocked channel, Node) | `tests/unit/bounded-memory.test.ts` | 96 MiB file, extra memory 7 to 26 MiB over 3 runs, send buffer 1088 KiB (high-water 1 MiB plus one chunk); passes |
+| PowerShell scripts | none | **Not run** (no PowerShell here, no Windows). `verify-windows.ps1` was only read and brace-balance checked. |
+
+**The 6 stand-in failures are limits of the stand-in, not product failures:** `extras.test.ts` needs a DOM (`document is not defined`); `gathered-sdp.test.ts` (5 tests) needs Vitest fake timers. **Not loadable:** `csp` (needs `vite`), `features` and `ui.smoke` (need `qrcode` and a DOM), `modes.real` and `pairing.real` (need `werift`). Those 13 files' worth of tests must be run with real Vitest. Counts include `it.each` expansion as the stand-in sees it and may differ slightly from Vitest's.
+
+**Baseline before any source change** (final harness run on the unmodified snapshot): 26 files, 229 passed, 6 failed, 5 could not load, the same stand-in limits as above. After the changes: 29 files, 254 passed (+12 `hardening`, +1 `bounded-memory`, +12 `pairing-code`), the same 6 stand-in failures, no existing test changed status.
+
+**Mocked-channel throughput** (about 50 MiB/s on this 1-CPU VM) is bound by the mock's timers and is **not** a transport benchmark. No speed improvement is claimed. No buffer sizes, chunk sizes or concurrency were changed, because no measurement showed a bottleneck.
+
+## Everything below is from an earlier revision
+
+> **Stale for the current source.** These results were produced on an **earlier revision** (20 unit files, 193 tests, 53 Playwright tests), before the recovery and screen-sharing work. They have not been re-run on the current source and must not be quoted for it. See [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md) for the authoritative status.
 
 Final release verification. Every result in the Results table was produced by re-running the check on this source in one Linux sandbox (Node 22.23.5, npm 10.9.9, a single CPU core); earlier reports were not accepted as proof. Statements that come from earlier work and were not re-run are marked as such. Nothing here was run on Windows or on a physical device.
 

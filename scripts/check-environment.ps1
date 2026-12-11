@@ -6,9 +6,10 @@
 # stops the command early and leaves $LASTEXITCODE at -1. Output is now captured completely and the script ends
 # with an explicit exit code, so the result never depends on a leftover $LASTEXITCODE.
 $ErrorActionPreference = 'Continue'
+. "$PSScriptRoot\common.ps1"
 
 function Get-ToolVersion([string]$name) {
-  $cmd = Get-Command $name -ErrorAction SilentlyContinue
+  $cmd = Get-ToolCommand $name   # npm.cmd, never npm.ps1 (blocked by the default execution policy)
   if (-not $cmd) { return @{ Status = 'missing' } }
   $text = ''
   try {

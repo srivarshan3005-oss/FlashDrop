@@ -34,7 +34,7 @@ describe('one-scan pairing with real WebRTC', () => {
     const sender = setup(hub, datas.map((d, i) => desc(`f${i}.bin`, d.length)));
     await sender.start();
     expect(sender.phase).toBe('waiting');
-    expect(sender.link).toMatch(/^https:\/\/example\.test\/FlashDrop\/#\/join\/[\w-]{43}\.[\w-]{22}\.[\w-]{43}$/);
+    expect(sender.link).toMatch(/^https:\/\/example\.test\/FlashDrop\/#\/join\/[\w-]{43}\.[\w-]{22}\.[\w-]{43}\.k[\w-]{43}$/); // the key after .k is the end-to-end secret; it lives in the fragment and is never sent to a server
 
     const receiver = await receiverFor(hub, sender);
     await until(() => receiver.phase === 'review', 5000);

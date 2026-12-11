@@ -1,0 +1,19 @@
+[package]
+name = "flashdrop"
+version = "0.2.0"
+description = "FlashDrop desktop: the FlashDrop web app in a native window (WebView2 / WebKitGTK / WKWebView)"
+edition = "2021"
+publish = false
+
+# Versions are the author's best knowledge and were NOT verified by a build (no Rust toolchain was available).
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"

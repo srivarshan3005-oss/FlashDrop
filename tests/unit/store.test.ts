@@ -81,3 +81,19 @@ describe('format', () => {
     expect(m.rate()).toBe(2_000_000);
   });
 });
+
+describe('recovery setting', () => {
+  it('defaults to auto, including for settings saved before it existed', () => {
+    expect(loadSettings().recovery).toBe('auto');
+    mem.set('flashdrop.settings.v3', JSON.stringify({ deviceName: 'Old', theme: 'dark', useStun: true, chunkKiB: 64, historyDays: 7 }));
+    expect(loadSettings().recovery).toBe('auto');
+  });
+  it('keeps off and always, and ignores anything else', () => {
+    for (const v of ['off', 'always'] as const) {
+      mem.set('flashdrop.settings.v3', JSON.stringify({ deviceName: 'x', recovery: v }));
+      expect(loadSettings().recovery).toBe(v);
+    }
+    mem.set('flashdrop.settings.v3', JSON.stringify({ deviceName: 'x', recovery: 'yes please' }));
+    expect(loadSettings().recovery).toBe('auto');
+  });
+});

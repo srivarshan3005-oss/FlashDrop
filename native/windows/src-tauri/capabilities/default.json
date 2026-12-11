@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "No native permissions: the page is plain web content.",
+  "windows": ["main"],
+  "permissions": []
+}

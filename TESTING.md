@@ -32,11 +32,15 @@ The current, dated results (what ran, what failed, what was not run) are in [doc
 
 ### Running the browser tests
 
-- `npm run test:e2e` builds the app in e2e mode and starts a real Worker (workerd), a test TURN server and the preview server. Specs: `app`, `offline`, `transfer`, `modes`, `rendering` (production CSS, CSP, six layouts, install), `dev-rendering` (Vite dev server on port 5174, started with `--bypass-lock` so it does not clash with your own dev server) and `features`.
+- `npm run test:e2e` builds the app in e2e mode and starts a real Worker (workerd), a test TURN server and the preview server. Specs: `app`, `offline`, `transfer`, `modes`, `recovery` and `share` (written, not yet run), `rendering` (production CSS, CSP, six layouts, install), `dev-rendering` (Vite dev server on port 5174, started with `--bypass-lock` so it does not clash with your own dev server) and `features`.
 - Each test has a 120 s budget; the slow ones (receiver disappears, queue) set 150 s.
 - A running `vite` or `vite preview` on the same port makes Vite 8 refuse to start a second one. Stop old servers first.
 - Where Playwright's browser download is blocked, install a Chromium binary another way (for example the npm package `@sparticuz/chromium`), then set `FD_CHROMIUM` to the unpacked binary and `FD_CHROMIUM_ARGS="--no-sandbox --disable-gpu"`. That binary is a headless build, not stock Chrome.
 - The dev-server CSS regression is also covered without a browser by `tests/unit/csp.test.ts` (production and dev policy, no `unsafe-inline`/`unsafe-eval`).
+
+### Everything in one go on Windows
+
+`.\scripts\verify-windows.ps1` (add `-E2E` for browser tests) runs install, typechecks, lint, unit and Worker tests, build and audits, and writes `verify-output\report.txt` with every exit code and test count. It reports BLOCKED or FAIL honestly and was **not executed by its author** (no Windows available). `tools/` holds offline stand-ins used when the registry was unreachable; see `tools/README.md`.
 
 ### Not covered by any automated test
 

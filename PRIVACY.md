@@ -25,3 +25,6 @@ Session id, one-time token and a certificate fingerprint. No file names, no pers
 ## v0.3 additions
 
 Preferences and appearance are stored locally. With several receivers the connection service sees each device's name and your approve/decline decision, never files. Local mode uses no service. Notifications, wake lock and the app badge are local browser features. Exports contain only names, sizes, times and measured speeds.
+
+## Recovery data (resumable receiving)
+When Settings > Resumable receiving is on, partial received files are kept in the browser's private storage for up to 24 hours (finished unsaved files up to 6 hours), and a list of them (file name, path, size, type, the sender's chosen label, timestamps; no contents, no hashes) is kept in `localStorage`. Nothing is sent anywhere. "Delete stored files now" and turning the setting off delete all of it. See [docs/RECOVERY.md](docs/RECOVERY.md).

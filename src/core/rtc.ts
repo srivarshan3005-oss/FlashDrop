@@ -77,6 +77,8 @@ export class Peer {
   connectionPath: ConnectionPath = 'unknown';
   onState: ((s: PeerState) => void) | null = null;
   onChannel: ((c: Channel) => void) | null = null;
+  /** Remote media arrived (screen sharing). Never used by file transfers. */
+  onTrack: ((stream: MediaStream, track: MediaStreamTrack) => void) | null = null;
 
   private pc: RTCPeerConnection;
   private channel: RTCDataChannel | null = null;
@@ -106,6 +108,18 @@ export class Peer {
       this.opts.onSignal({ t: 'ice', c: init });
     };
     this.pc.ondatachannel = (e) => this.bind(e.channel);
+    this.pc.ontrack = (e) => this.onTrack?.(e.streams[0] ?? new MediaStream([e.track]), e.track);
+  }
+
+  /** Offerer only, before prepareOffer(): send this stream's tracks (screen sharing). The person chose the stream. */
+  addStream(stream: MediaStream): void {
+    for (const t of stream.getTracks()) this.pc.addTrack(t, stream);
+  }
+  videoSender(): RTCRtpSender | null {
+    return this.pc.getSenders().find((s) => s.track?.kind === 'video') ?? null;
+  }
+  getStats(): Promise<RTCStatsReport> {
+    return this.pc.getStats();
   }
 
   private set(s: PeerState, failure = '') {
@@ -225,10 +239,13 @@ export class Peer {
     return this.connectionPath;
   }
 
-  /** Largest single DataChannel message the peer accepts (negotiated). Conservative 64 KiB when it cannot be read. */
+  /** Bytes the layer above adds to every message (end-to-end encryption framing); the usable maximum shrinks by this much. */
+  reservedBytes = 0;
+  /** Largest single DataChannel message the peer accepts (negotiated), minus reserved bytes. Conservative 64 KiB when it cannot be read. */
   get maxMessageSize(): number {
     const m = (this.pc as unknown as { sctp?: { maxMessageSize?: number } }).sctp?.maxMessageSize;
-    return typeof m === 'number' && m > 0 ? Math.min(m, 256 * 1024) : 64 * 1024;
+    const base = typeof m === 'number' && m > 0 ? Math.min(m, 256 * 1024) : 64 * 1024;
+    return Math.max(4096, base - this.reservedBytes);
   }
 
   /** Safe-to-display connection report (candidate types, protocol, RTT, counters). Null when stats are unavailable. */

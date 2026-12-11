@@ -1,33 +1,79 @@
-# Installation
+# Installation (Windows PowerShell 5.1)
 
-## Use the app
-Open the GitHub Pages URL in Chrome, Edge, Firefox or Safari. To install: Chrome/Edge show an Install button (also on FlashDrop's Home page); on iPhone/iPad use Share, then Add to Home Screen. After the first load the app opens offline.
+## Use the public app
+After the GitHub Pages workflow succeeds, open:
+https://srivarshan3005-oss.github.io/FlashDrop/
 
-## Run the whole thing locally (app + signaling Worker)
+The static app is hosted for free. After the first load, its PWA shell can open offline. Local mode uses the manual offer/reply codes and does not require a hosted signaling Worker.
+
+## Run locally
+
+Open PowerShell in the project folder (the folder containing `package.json`):
 
 ```powershell
-npm ci
-npm ci --prefix worker
-npm --prefix worker run dev                                   # terminal 1: http://127.0.0.1:8787
-"VITE_SIGNALING_URL=http://127.0.0.1:8787" | Out-File -Encoding ascii .env.local
-npm run dev                                                   # terminal 2: http://localhost:5173/FlashDrop/
+.\scripts\check-environment.ps1
+.\scripts\setup.ps1
+.\scripts\run.ps1
 ```
 
-Open the app in two browser windows: one for Send, one for Receive (use *Receive*, or paste the QR link from the sender into the second window's address bar to simulate the phone's camera app). Cross-network and real-phone behaviour cannot be tested locally.
+Open http://localhost:5173/FlashDrop/. If that port is occupied, use `.\scripts\run.ps1 -Port 5174`.
 
+## Requirements
 
-## Windows 11: exact steps
+- Windows 11 with Windows PowerShell 5.1 or PowerShell 7.
+- Node.js 22.12 or newer. Node.js 26 is supported by the version check.
+- Git is needed only for publishing.
+- No administrator rights, paid service, API key, custom domain or hosted Worker is required for local mode or static Pages publishing.
 
-1. Open **PowerShell** (not as administrator) in the project folder. Folder names with spaces are fine.
-2. Install Node.js **22.12 or newer** (22 LTS or later): `winget install OpenJS.NodeJS.LTS`, then close and reopen PowerShell. Check with `node --version`. Git is optional for running the app.
-3. If scripts are blocked, allow them for this window only: `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`
-4. Check the tools: `.\scripts\check-environment.ps1`. It exits 0 only when every required tool is present and new enough, and 1 otherwise; `setup.ps1` reads that result.
-5. Install everything (app and Worker): `.\scripts\setup.ps1`
-6. Start the app: `.\scripts\run.ps1` (add `-Port 5174` to use another port), then open http://localhost:5173/FlashDrop/. It refuses to start if the port is taken. Stop it with **Ctrl+C**; answer **Y** if Windows asks to terminate the batch job.
-7. Local mode works as is. For Online, Global Direct and several receivers you need a signaling Worker: in a second PowerShell window run `npm --prefix worker run dev` (127.0.0.1:8787) and start the app with `$env:VITE_SIGNALING_URL = 'http://127.0.0.1:8787'` set first, or deploy the Worker (see [DEPLOYMENT.md](DEPLOYMENT.md)).
-8. Checks: `.\scripts\test.ps1` (typecheck, lint, unit tests). Add `-Worker` for the Worker integration tests, `-Bench` for the loopback benchmark, `-E2E` for browser tests (first run `npx playwright install chromium`).
-9. Production build: `.\scripts\build.ps1` (output in `dist\`).
+Install missing tools once:
 
-### What has and has not been verified for these scripts
+```powershell
+winget install OpenJS.NodeJS.LTS
+winget install Git.Git
+```
 
-The scripts were repaired in this release: the old checker piped `node --version` into `Select-Object -First 1`, which stops the command early and leaves `$LASTEXITCODE` at -1, so `setup.ps1` reported a false failure. Output is now captured completely, every script ends with an explicit exit code, and `npm.cmd` is used. They were run under **PowerShell 7.7 on Linux** (success, missing Node, too-old Node, a stale `$LASTEXITCODE`, and a port already in use). They have **not** been run on Windows 11 or Windows PowerShell 5.1. They avoid PowerShell 7-only syntax, but that is by reading, not by running. Please report any problem.
+Close and reopen PowerShell after installation. If PowerShell blocks local scripts, allow scripts only in the current window:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+```
+
+## Optional signaling Worker development
+
+Only install Worker dependencies if you are developing or testing the optional signaling service:
+
+```powershell
+.\scripts\setup.ps1 -Worker
+npm --prefix worker run dev
+```
+
+For a local app connected to that local Worker, open another PowerShell window:
+
+```powershell
+$env:VITE_SIGNALING_URL = 'http://127.0.0.1:8787'
+.\scripts\run.ps1 -Port 5174
+```
+
+The hosted static site can be published without this Worker. Without a configured Worker, Online / Global Direct QR sessions and multi-receiver lobbies cannot be started. Local mode remains available.
+
+## Tests and build
+
+```powershell
+.\scripts\test.ps1
+.\scripts\build.ps1
+```
+
+Optional suites:
+
+```powershell
+.\scripts\setup.ps1 -Worker
+.\scripts\test.ps1 -Worker
+npx playwright install chromium
+.\scripts\test.ps1 -E2E
+```
+
+Worker integration and browser tests require their dependencies and browser binaries. Do not interpret a missing toolchain as a passing test.
+
+## Script compatibility evidence
+
+The scripts are written for Windows PowerShell 5.1 and PowerShell 7. They have not been executed on Windows 11 / Windows PowerShell 5.1 in this environment. The publishing script must be run on the user's Windows machine to verify the local Git credential prompt and actual push.

@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">FlashDrop</string>
+    <string name="transfer_title">FlashDrop transfer in progress</string>
+    <string name="transfer_channel">Transfers</string>
+</resources>

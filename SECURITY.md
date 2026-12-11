@@ -24,7 +24,7 @@ FlashDrop has **not** been independently audited. This document states what is d
 - The signaling operator (you) can see file names, sizes and IP addresses of the two devices, and can deny service. It cannot read or alter file contents or impersonate the sender.
 - Someone who photographs or watches your QR code before the receiver scans it can scan it first. The QR works once and expires in 5 minutes; the real receiver would then see "already scanned". Show it only to the person you intend.
 - The `ALLOWED_ORIGINS` check stops other *websites* from using your Worker through browsers; it does not stop non-browser clients.
-- No resume after interruption. No audit. Browser and OS security apply.
+- A connection never survives a restart; resumable receiving (see [docs/RECOVERY.md](docs/RECOVERY.md)) stores partial data unencrypted in the browser's private storage until it expires or you delete it. No independent audit; [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md) is a self-review. Browser and OS security apply.
 
 ## Reporting
 
@@ -45,3 +45,9 @@ Open a private security advisory on the GitHub repository.
 - **Frontend:** strict CSP in production (`script-src 'self'`, `style-src 'self'`, no `unsafe-inline`, no `unsafe-eval`; CSS is a real file). Development uses a random per-start style nonce only. No source maps are shipped. No secrets are in the repository (the e2e files contain fake test constants). The service worker caches only same-origin precached files, never signaling traffic or file data. Local storage holds settings, theme and history metadata (names, sizes, times), never file contents. Received text is rendered as text; previews exclude SVG and never render HTML.
 - **Known residual risks (not fixable at zero cost):** the Origin check is not authentication, so a non-browser client can spoof it and exhaust the daily session cap; anyone who sees a multi-receiver QR can fill its pending-request slots until the sender ends the lobby; lobby claims count against the daily cap before the token is checked; GitHub Pages cannot send response headers, so `frame-ancestors` (clickjacking protection) is unavailable and the CSP is delivered in a meta tag.
 - **Dependencies:** `npm audit` reports 0 vulnerabilities for the app (including dev tools) and the Worker. The four earlier findings were in the test-only package `node-turn` (its unused command-line script pulls `js-yaml` 3 and `log4js` 6.3 with `flatted` 2). They are cleared by npm `overrides` scoped to `node-turn` (`js-yaml` 5.5.1, `log4js` 6.9.1). FlashDrop only uses the library part of `node-turn`, which loads neither; the TURN-based browser tests still pass.
+
+## Recovery and screen sharing
+See [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md) for the review of the resume protocol, stored records and screen sharing, including what was and was not tested.
+
+## Update 2026-12-11 (overrides earlier six-digit statements here and in other documents)
+The cleartext fallback is removed. Online QR/link sessions fail closed without a key. Six-digit joining is disabled in the UI; PAKE is not implemented. Local mode now runs the same Noise handshake: the offer code carries a one-time key and the handshake is bound to both DTLS fingerprints. Anyone who obtains the offer code obtains the key, so exchange it privately. Old keyless codes are rejected.

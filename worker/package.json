@@ -8,7 +8,8 @@
     "dev": "wrangler dev --local --port 8787 --ip 127.0.0.1 --var ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --test-concurrency=1 test/integration.test.mjs",
+    "test": "node --test --test-concurrency=1 test/integration.test.mjs test/codes.test.mjs test/codes-disabled.test.mjs",
+    "test:codes": "node --experimental-strip-types --test test/codes.test.mjs",
     "dev:test": "wrangler dev --local --port 8787 --ip 127.0.0.1 --var ALLOWED_ORIGINS:http://localhost:4173,http://127.0.0.1:4173 --var MAX_SESSIONS_PER_IP_PER_10MIN:100000 --var MAX_SESSIONS_PER_DAY:100000 --var PENDING_TTL_SECONDS:300 --var TURN_KEY_ID:e2e-key --var TURN_API_TOKEN:e2e-secret-token --var TURN_API_BASE:http://127.0.0.1:8898"
   },
   "devDependencies": {

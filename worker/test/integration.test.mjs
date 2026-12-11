@@ -449,3 +449,61 @@ describe('multi-receiver lobby (one QR, each receiver approved individually)', (
     assert.equal((await post(`/v1/lobbies/${body.id}/claims`, { token: body.joinToken, name: 'Late' })).status, 404);
   });
 });
+
+describe('six-digit pairing codes (real workerd)', () => {
+  let cw;
+  before(async () => { cw = await start(8813, { LOBBY_TTL_SECONDS: '60', MAX_SESSIONS_PER_IP_PER_10MIN: '1000', ENABLE_CODE_ROUTES: 'true' }); });
+  const post = async (path, body, origin = ORIGIN) => {
+    const r = await fetch(`${cw.url}${path}`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+    return { status: r.status, body: await r.json().catch(() => null), headers: r.headers };
+  };
+  const FP = 'F'.repeat(43);
+  const lobby = async () => (await post('/v1/lobbies')).body;
+  const mk = async (l, over = {}) => post('/v1/codes', { lobbyId: l.id, senderToken: l.senderToken, joinToken: l.joinToken, fp: FP, ...over });
+
+  it('creates a six-digit code for the lobby owner and redeems it exactly once', async () => {
+    const l = await lobby();
+    const c = await mk(l, { direct: true });
+    assert.equal(c.status, 201);
+    assert.match(c.body.code, /^\d{6}$/);
+    assert.ok(c.body.ttlMs > 0 && c.body.ttlMs <= 300_000);
+    const r = await post('/v1/codes/redeem', { code: c.body.code });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, { lobbyId: l.id, joinToken: l.joinToken, fp: FP, direct: true });
+    assert.equal((await post('/v1/codes/redeem', { code: c.body.code })).status, 404);
+  });
+
+  it('refuses to make a code without both secrets, and for foreign origins', async () => {
+    const l = await lobby(); const other = await lobby();
+    assert.equal((await mk(l, { senderToken: other.senderToken })).status, 403);
+    assert.equal((await mk(l, { joinToken: other.joinToken })).status, 403);
+    assert.equal((await mk(l, { senderToken: 'short' })).status, 400);
+    assert.equal((await mk(l, { fp: 'nope' })).status, 400);
+    assert.equal((await post('/v1/codes', { lobbyId: l.id, senderToken: l.senderToken, joinToken: l.joinToken, fp: FP }, 'https://evil.example')).status, 403);
+    assert.equal((await post('/v1/codes/redeem', { code: '123456' }, 'https://evil.example')).status, 403);
+  });
+
+  it('a new code replaces the previous one for the same lobby', async () => {
+    const l = await lobby();
+    const a = await mk(l); const b = await mk(l);
+    assert.equal((await post('/v1/codes/redeem', { code: a.body.code })).status, 404);
+    assert.equal((await post('/v1/codes/redeem', { code: b.body.code })).status, 200);
+  });
+
+  it('redeeming never reveals whether a code existed, and malformed input is just a failed guess', async () => {
+    const x = await post('/v1/codes/redeem', { code: '000000' });
+    const y = await post('/v1/codes/redeem', { code: 'abcdef' });
+    const z = await post('/v1/codes/redeem', {});
+    for (const r of [x, y, z]) { assert.equal(r.status, 404); assert.deepEqual(r.body, { error: 'not-found' }); }
+  });
+
+  it('locks a client out after repeated wrong guesses, even for the right code', async () => {
+    const l = await lobby();
+    const c = await mk(l);
+    let last;
+    for (let i = 0; i < 12; i++) last = await post('/v1/codes/redeem', { code: i % 2 ? '000000' : '999999' });
+    assert.equal(last.status, 429);
+    assert.ok(Number(last.headers.get('retry-after')) > 0);
+    assert.equal((await post('/v1/codes/redeem', { code: c.body.code })).status, 429);
+  });
+});

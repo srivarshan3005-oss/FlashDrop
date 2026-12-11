@@ -1,6 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2.js';
-import { DEFAULT_CHUNK, MAX_TEXT_CHARS, parseMsg, PROTOCOL_VERSION, ProtocolError, type Channel, type FileMeta, type Msg } from './protocol';
-import type { FileWriter, Sink } from './sink';
+import { DEFAULT_CHUNK, MAX_RESUME_ENTRIES, MAX_TEXT_CHARS, parseMsg, PROTOCOL_VERSION, ProtocolError, type Channel, type FileMeta, type Msg, type ResumeOffer } from './protocol';
+import type { FileWriter, ResumeCandidate, Sink } from './sink';
 import { SpeedMeter, toHex } from './format';
 import { ChunkTuner, RateLimiter, Samples } from './tuner';
 
@@ -25,6 +25,8 @@ export interface FileProgress {
 export interface Progress {
   state: TransferState;
   bytes: number;
+  /** bytes of this transfer that were already stored from an earlier session (counted in `bytes`, not in speed) */
+  resumed?: number;
   total: number;
   /** measured bytes per second over the last few seconds */
   rate: number;
@@ -62,8 +64,21 @@ export interface SendItem {
 
 /** Bytes buffered inside the channel before the sender waits. */
 export const HIGH_WATER = 1024 * 1024;
+/** The receiver reports committed bytes at least this often. */
+export const ACK_EVERY = 512 * 1024;
+/**
+ * Most bytes a sender keeps unacknowledged (sent but not yet committed to storage by the receiver). It stays below
+ * RECEIVER_QUEUE_PAUSE so a current sender never trips the receiver's emergency pause (which causes stop-and-go).
+ */
+export const ACK_WINDOW = 6 * 1024 * 1024;
+/** Progress callbacks on the data path are limited to this rate; state changes still emit immediately. */
+const EMIT_MS = 100;
+/** Stored data is verified in blocks of this size so memory stays bounded and the event loop keeps breathing. */
+const VERIFY_BLOCK = 1024 * 1024;
 const RECEIVER_QUEUE_PAUSE = 8 * 1024 * 1024;
 const RECEIVER_QUEUE_RESUME = 2 * 1024 * 1024;
+/** A peer that keeps sending long after being asked to pause is not honouring flow control; stop before memory runs out. */
+export const RECEIVER_QUEUE_HARD = 32 * 1024 * 1024;
 const STALL_MS = 30_000;
 
 const newId = () => toHex(crypto.getRandomValues(new Uint8Array(8)));
@@ -74,6 +89,7 @@ abstract class Base {
   protected state: TransferState;
   protected total = 0;
   protected bytes = 0;
+  protected resumed = 0;
   protected error?: string;
   protected pausedByPeer = false;
   protected samples = new Samples(120);
@@ -94,7 +110,7 @@ abstract class Base {
   }
   snapshot(): Progress {
     return {
-      state: this.state, bytes: this.bytes, total: this.total, rate: this.state === 'transferring' ? this.speed.rate() : 0, files: this.files, error: this.error, pausedByPeer: this.pausedByPeer,
+      state: this.state, bytes: this.bytes, resumed: this.resumed, total: this.total, rate: this.state === 'transferring' ? this.speed.rate() : 0, files: this.files, error: this.error, pausedByPeer: this.pausedByPeer,
       peak: this.peak, samples: [...this.samples.values], rtt: this.rtt, chunk: this.chunkNow,
     };
   }
@@ -140,8 +156,14 @@ abstract class Base {
         return false;
     }
   }
+  private lastEmit = 0;
   protected emit() {
+    this.lastEmit = performance.now();
     this.onProgress?.(this.snapshot());
+  }
+  /** Data-path progress: at most one callback per EMIT_MS, so large transfers do not spend CPU on UI updates. */
+  protected emitSoon() {
+    if (performance.now() - this.lastEmit >= EMIT_MS) this.emit();
   }
   protected isFinal() {
     return ['completed', 'rejected', 'cancelled', 'failed'].includes(this.state);
@@ -175,6 +197,12 @@ export class Sender extends Base {
   private readAhead: boolean;
   private lastTick = 0;
   private maxMsg = Infinity;
+  private acked = 0;
+  private ackSeen = false;
+  private curIdx = 0;
+  private curBase = 0;
+  private resumeOffer?: ResumeOffer[];
+  private plan = new Map<number, { offset: number; hasher: ReturnType<typeof sha256.create> }>();
 
   constructor(ch: Channel, private items: SendItem[], o: number | SenderOptions = DEFAULT_CHUNK) {
     super(ch, 'awaiting-approval');
@@ -291,6 +319,7 @@ export class Sender extends Base {
     switch (m.t) {
       case 'accept':
         if (this.state === 'awaiting-approval') {
+          this.resumeOffer = m.resume;
           this.setState('transferring');
           void this.run().catch((e) => {
             if (!this.isFinal()) {
@@ -320,12 +349,24 @@ export class Sender extends Base {
           this.poke();
         }
         break;
-      case 'file-result':
-        this.results.set(m.id, { ok: m.ok, reason: m.reason });
-        if (this.files[m.id]) {
-          this.files[m.id].status = m.ok ? 'done' : 'failed';
-          this.files[m.id].error = m.reason;
+      case 'ack': {
+        this.ackSeen = true;
+        const b = Math.min(m.bytes, this.sent); // never trust more than was actually sent
+        if (b > this.acked) {
+          this.acked = b;
+          this.refreshBytes();
+          this.emitSoon();
+          this.poke();
         }
+        break;
+      }
+      case 'file-result':
+        // A result for a file that is not in this offer is hostile or buggy: it must neither count toward completion
+        // nor grow this map (ids are attacker-chosen integers).
+        if (!this.files[m.id]) break;
+        this.results.set(m.id, { ok: m.ok, reason: m.reason });
+        this.files[m.id].status = m.ok ? 'done' : 'failed';
+        this.files[m.id].error = m.reason;
         this.emit();
         this.checkAllResults();
         break;
@@ -353,24 +394,92 @@ export class Sender extends Base {
       await new Promise<void>((r) => (this.wake = r));
     }
   }
+  /** Wait while too many bytes are unacknowledged. Only active once the receiver has shown it sends acks. */
+  private async awaitWindow() {
+    while (this.ackSeen && this.sent - this.acked >= ACK_WINDOW && !this.cancelled && !this.isFinal() && this.ch.readyState === 'open') {
+      await new Promise<void>((r) => (this.wake = r));
+    }
+  }
+  /** Bytes the receiver has not yet acknowledged (0 means everything sent is committed). */
+  get unacked() {
+    return this.sent - this.acked;
+  }
   private delivered() {
     return Math.max(0, this.sent - this.ch.bufferedAmount);
+  }
+  /** Progress is the receiver's committed bytes when it reports them; otherwise bytes that left the send buffer. */
+  private refreshBytes() {
+    this.bytes = this.ackSeen ? this.acked : this.delivered();
+    const fp = this.files[this.curIdx];
+    if (fp && this.ackSeen) fp.bytes = Math.max(0, Math.min(fp.meta.size, this.bytes - this.curBase));
+    this.speed.add(this.bytes);
+    this.sample();
+  }
+
+  /**
+   * The receiver offered stored bytes. Hash the same range of our own file and keep only offsets whose SHA-256 matches, so
+   * a corrupted, truncated or different stored copy is never continued. Always answers with a plan (possibly empty).
+   */
+  private async planResume() {
+    const entries = this.resumeOffer;
+    if (!entries?.length) return;
+    const agreed: { id: number; offset: number }[] = [];
+    const keepAlive = setInterval(() => this.sendMsg({ t: 'working' }), 2000);
+    try {
+      for (const e of entries) {
+        const item = this.items[e.id];
+        if (!item || e.offset <= 0 || e.offset > item.file.size) continue;
+        const hasher = sha256.create();
+        for (let pos = 0; pos < e.offset; pos += VERIFY_BLOCK) {
+          if (this.cancelled || this.isFinal()) return;
+          hasher.update(new Uint8Array(await item.file.slice(pos, Math.min(e.offset, pos + VERIFY_BLOCK)).arrayBuffer()));
+        }
+        if (toHex(hasher.clone().digest()) === e.sha256) {
+          this.plan.set(e.id, { offset: e.offset, hasher });
+          agreed.push({ id: e.id, offset: e.offset });
+        }
+      }
+    } finally {
+      clearInterval(keepAlive);
+    }
+    this.sendMsg({ t: 'resume-plan', files: agreed });
   }
 
   private async run() {
     this.lastTick = performance.now();
+    try {
+      await this.planResume();
+    } catch {
+      // A file we cannot read back to verify is simply sent from the start.
+      this.plan.clear();
+      if (this.resumeOffer?.length) this.sendMsg({ t: 'resume-plan', files: [] });
+    }
+    if (this.cancelled || this.isFinal()) return;
     for (let i = 0; i < this.items.length; i++) {
       const { file } = this.items[i];
       const fp = this.files[i];
+      this.curIdx = i;
+      this.curBase = this.sent;
+      const resumed = this.plan.get(i);
+      const skip = resumed?.offset ?? 0;
+      if (skip) {
+        // Already stored and verified on the receiver: counts as progress, never as speed.
+        this.sent += skip;
+        this.acked += skip;
+        this.resumed += skip;
+        this.speed.skip(skip);
+        fp.bytes = skip;
+      }
       fp.status = 'active';
       this.sendMsg({ t: 'file-start', id: i });
-      const hash = sha256.create();
-      let pos = 0;
+      const hash = resumed?.hasher ?? sha256.create();
+      let pos = skip;
       // Slices are read ahead (at most one in addition to the one being sent) so disk reads overlap network sends.
       const start = (): { len: number; data: Promise<ArrayBuffer> } | null => {
         if (pos >= file.size) return null;
         const len = Math.min(this.chunk, file.size - pos);
         const data = file.slice(pos, pos + len).arrayBuffer();
+        data.catch(() => {}); // the loop awaits it; this only prevents an unhandled rejection if we stop first
         pos += len;
         return { len, data };
       };
@@ -379,16 +488,15 @@ export class Sender extends Base {
         const nxt = this.readAhead ? start() : null;
         await this.waitWhilePaused();
         await this.drain();
+        await this.awaitWindow();
         if (this.cancelled || this.isFinal()) return;
         await this.limiter?.take(cur.len);
         const buf = await cur.data;
         hash.update(new Uint8Array(buf));
         this.sendBuf(buf);
         this.sent += buf.byteLength;
-        fp.bytes += buf.byteLength;
-        this.bytes = this.delivered();
-        this.speed.add(this.bytes);
-        this.sample();
+        if (!this.ackSeen) fp.bytes += buf.byteLength;
+        this.refreshBytes();
         if (this.tuner) {
           const now = performance.now();
           const cfg = this.tuner.observe(buf.byteLength, now - this.lastTick);
@@ -399,7 +507,7 @@ export class Sender extends Base {
             this.applyHighWater(cfg.highWater);
           }
         }
-        this.emit();
+        this.emitSoon();
         cur = nxt ?? start();
       }
       fp.sha256 = toHex(hash.digest());
@@ -434,6 +542,10 @@ export class Receiver extends Base {
   private lastActivity = Date.now();
   private watchdog: ReturnType<typeof setInterval> | null = null;
   private localPaused = false;
+  private lastAck = 0;
+  private resumeCands = new Map<number, ResumeCandidate>();
+  private plan = new Map<number, ResumeCandidate>();
+  private awaitingPlan = false;
   /** Called when a file has been verified and saved. */
   onFileSaved: ((meta: FileMeta, savedName: string) => void) | null = null;
   /** Called when the whole transfer reaches a final state. */
@@ -446,7 +558,7 @@ export class Receiver extends Base {
   }
 
   /** Accept the pending offer. `sink` must already be chosen by the user (needed for file pickers). */
-  accept(sink: Sink) {
+  accept(sink: Sink, resume: ResumeCandidate[] = []) {
     if (!this.offer || this.state !== 'awaiting-approval') return;
     if (this.offer.total > sink.maxBytes) {
       this.reject('Not enough room to hold this transfer in the browser.');
@@ -460,7 +572,11 @@ export class Receiver extends Base {
         this.fail('The connection stalled. No data arrived for 30 seconds.');
       }
     }, 5000);
-    this.sendMsg({ t: 'accept' });
+    const offered = resume.filter((c) => this.offer!.files[c.id] && c.offset > 0 && c.offset <= this.offer!.files[c.id].size).slice(0, MAX_RESUME_ENTRIES);
+    this.resumeCands = new Map(offered.map((c) => [c.id, c]));
+    this.awaitingPlan = offered.length > 0;
+    this.sendMsg(offered.length ? { t: 'accept', resume: offered.map((c) => ({ id: c.id, offset: c.offset, sha256: c.sha256 })) } : { t: 'accept' });
+    this.sendMsg({ t: 'ack', bytes: 0 }); // tells the sender to use the acknowledgement window from the first byte
   }
   reject(reason?: string) {
     if (this.state !== 'awaiting-approval') return;
@@ -471,6 +587,7 @@ export class Receiver extends Base {
     if (this.isFinal()) return;
     this.sendMsg({ t: 'cancel' });
     void this.discardCurrent();
+    void this.dropCandidates();
     this.finalize('cancelled', 'You cancelled the transfer.');
   }
   pause() {
@@ -495,27 +612,49 @@ export class Receiver extends Base {
   private fail(reason: string) {
     if (this.isFinal()) return;
     this.sendMsg({ t: 'cancel', reason });
-    void this.discardCurrent();
+    void this.discardCurrent(true);
     this.finalize('failed', reason);
   }
   private onClosed() {
     // Before any offer there is nothing to fail; keep whatever result is already on screen.
     if (!this.offer) return;
     if (!this.isFinal()) {
-      void this.discardCurrent();
+      void this.discardCurrent(true);
       this.finalize('failed', 'The connection closed before the transfer finished.');
     }
   }
-  private async discardCurrent() {
+  private flushAck() {
+    if (this.bytes === this.lastAck) return;
+    this.lastAck = this.bytes;
+    this.sendMsg({ t: 'ack', bytes: this.bytes });
+  }
+  /** `keep`: the transfer was interrupted, so store what has arrived for a later resume instead of deleting it. */
+  private async discardCurrent(keep = false) {
     const w = this.writer;
     this.writer = null;
     this.cur = -1;
-    if (w) await w.abort().catch(() => {});
+    if (w) await (keep && w.suspend ? w.suspend() : w.abort()).catch(() => {});
+  }
+  /** Delete stored copies that were offered for resuming but will not be used. */
+  private async dropCandidates() {
+    const ids = [...this.resumeCands.keys()].filter((id) => !this.plan.has(id));
+    this.resumeCands.clear();
+    this.awaitingPlan = false;
+    for (const id of ids) await this.sink?.discardResume?.(id).catch(() => {});
+  }
+  /** The page is closing: keep what has arrived (best effort; the browser may stop the page before storage finishes). */
+  suspendForUnload() {
+    if (!this.isFinal()) void this.discardCurrent(true);
   }
 
   private enqueue(data: unknown) {
-    const size = typeof data === 'string' ? 0 : (data as ArrayBuffer).byteLength ?? 0;
+    const size = typeof data === 'string' ? data.length : (data as ArrayBuffer).byteLength ?? 0;
     this.queued += size;
+    if (this.queued > RECEIVER_QUEUE_HARD && !this.isFinal()) {
+      this.fail('The other device ignored the request to slow down.');
+      this.queued -= size;
+      return;
+    }
     if (!this.sentPause && this.queued > RECEIVER_QUEUE_PAUSE && this.state === 'transferring' && !this.localPaused) {
       this.sentPause = true;
       this.sendMsg({ t: 'pause' });
@@ -541,13 +680,29 @@ export class Receiver extends Base {
     if (this.curBytes + data.byteLength > meta.size) return this.fail('The sender sent more data than it announced.');
     const chunk = new Uint8Array(data);
     this.hash.update(chunk);
-    await this.writer.write(chunk);
+    try {
+      await this.writer.write(chunk);
+    } catch (e) {
+      return this.fail(describeStorageError(e));
+    }
+    if (this.curBytes + chunk.byteLength < meta.size) this.chunkNow = chunk.byteLength; // last full chunk size seen
     this.curBytes += chunk.byteLength;
     this.bytes += chunk.byteLength;
     this.files[this.cur].bytes = this.curBytes;
     this.speed.add(this.bytes);
     this.sample();
-    this.emit();
+    if (this.bytes - this.lastAck >= ACK_EVERY) this.flushAck();
+    this.emitSoon();
+  }
+
+  /** Opens the sink's writer; a storage failure becomes a readable failed transfer instead of a raw exception. */
+  private async openWriter(id: number, resume?: { offset: number }): Promise<FileWriter | null> {
+    try {
+      return await this.sink!.openFile(this.offer!.files[id], resume);
+    } catch (e) {
+      this.fail(describeStorageError(e));
+      return null;
+    }
   }
 
   private async handleControl(raw: string) {
@@ -577,9 +732,22 @@ export class Receiver extends Base {
         this.emit();
         this.onOffer?.(this.offer);
         return;
+      case 'working':
+        return; // keep-alive: receiving it already refreshed the stall timer
+      case 'resume-plan': {
+        if (!this.awaitingPlan || !this.sink) return;
+        for (const f of m.files) {
+          const c = this.resumeCands.get(f.id);
+          if (!c || f.offset !== c.offset) return this.fail('The sender sent an invalid recovery plan.');
+        }
+        this.plan = new Map(m.files.map((f) => [f.id, this.resumeCands.get(f.id)!]));
+        await this.dropCandidates();
+        return;
+      }
       case 'cancel':
         if (!this.offer || this.isFinal()) return; // stray cancel while idle
         await this.discardCurrent();
+        await this.dropCandidates();
         this.finalize('cancelled', m.reason ?? 'The sender cancelled the transfer.');
         return;
       case 'pause':
@@ -599,11 +767,24 @@ export class Receiver extends Base {
         if (!this.offer || !this.sink || m.id !== this.cur + 1 || m.id >= this.offer.files.length || this.writer) {
           return this.fail('Files arrived out of order.');
         }
+        if (this.awaitingPlan) await this.dropCandidates(); // an older sender ignores resume offers and starts files at once
         this.cur = m.id;
         this.curBytes = 0;
         this.hash = sha256.create();
+        const cand = this.plan.get(m.id);
         this.files[m.id].status = 'active';
-        this.writer = await this.sink.openFile(this.offer.files[m.id]);
+        if (cand) {
+          this.hash = cand.hasher;
+          this.curBytes = cand.offset;
+          this.bytes += cand.offset;
+          this.resumed += cand.offset;
+          this.speed.skip(cand.offset);
+          this.files[m.id].bytes = cand.offset;
+          this.writer = await this.openWriter(m.id, { offset: cand.offset });
+        } else {
+          this.writer = await this.openWriter(m.id);
+        }
+        if (!this.writer) return;
         this.emit();
         return;
       }
@@ -625,7 +806,17 @@ export class Receiver extends Base {
           this.fail(`${meta.name}: ${fp.error}`);
           return;
         }
-        const saved = await w.close();
+        let saved: string;
+        try {
+          saved = await w.close();
+        } catch (e) {
+          fp.status = 'failed';
+          fp.error = describeStorageError(e);
+          this.sendMsg({ t: 'file-result', id: m.id, ok: false, reason: fp.error });
+          this.fail(`${meta.name}: ${fp.error}`);
+          return;
+        }
+        this.flushAck();
         fp.status = 'done';
         this.sendMsg({ t: 'file-result', id: m.id, ok: true });
         this.onFileSaved?.(meta, saved);
@@ -640,6 +831,13 @@ export class Receiver extends Base {
         return;
     }
   }
+}
+
+/** Turn a storage failure into a message the person can act on. */
+export function describeStorageError(e: unknown): string {
+  const name = e instanceof Error ? e.name : '';
+  if (name === 'QuotaExceededError') return 'Not enough free storage on this device to save the file.';
+  return `Could not save the file: ${e instanceof Error && e.message ? e.message : 'unknown storage error'}.`;
 }
 
 function m_isOffer(raw: string): boolean {

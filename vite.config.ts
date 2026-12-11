@@ -78,6 +78,8 @@ export default defineConfig(({ mode, command }) => {
   return {
     base: '/FlashDrop/',
     define: { __APP_VERSION__: JSON.stringify(pkg.version) },
+    // noise-handshake imports sodium-universal (native addon in Node). The browser needs the pure-JS implementation.
+    resolve: { alias: { 'sodium-universal': 'sodium-javascript' } },
     build: { target: 'es2022', assetsInlineLimit: 0, sourcemap: false },
     html: dev ? { cspNonce: nonce } : undefined,
     plugins: [
@@ -85,6 +87,6 @@ export default defineConfig(({ mode, command }) => {
       signalingCsp(loadEnv(mode, process.cwd(), 'VITE_').VITE_SIGNALING_URL ?? process.env.VITE_SIGNALING_URL),
       ...(dev ? [devStyleNonce(nonce)] : []),
     ],
-    test: { include: ['tests/unit/**/*.test.ts'], environment: 'node' },
+    test: { include: ['tests/unit/**/*.test.ts'], environment: 'node', server: { deps: { inline: ['noise-handshake'] } } },
   };
 });

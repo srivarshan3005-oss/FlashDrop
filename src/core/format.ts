@@ -30,10 +30,15 @@ export function toHex(bytes: Uint8Array): string {
 /** Sliding-window speed meter based on actual bytes moved and real elapsed time. */
 export class SpeedMeter {
   private samples: { t: number; bytes: number }[] = [];
+  private skipped = 0;
+  /** Bytes that were already present (a resumed file): excluded so they never show up as a burst of speed. */
+  skip(n: number): void {
+    this.skipped += n;
+  }
   constructor(private windowMs = 3000, private now: () => number = () => performance.now()) {}
   add(totalBytes: number): void {
     const t = this.now();
-    this.samples.push({ t, bytes: totalBytes });
+    this.samples.push({ t, bytes: totalBytes - this.skipped });
     const cutoff = t - this.windowMs;
     while (this.samples.length > 2 && this.samples[1].t < cutoff) this.samples.shift();
   }

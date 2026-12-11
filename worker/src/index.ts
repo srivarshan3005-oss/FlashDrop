@@ -1,3 +1,4 @@
+import { CODE_RE, CodeBook, type CodeEntry, type CreateResult, type RedeemResult } from './codes';
 import { DurableObject } from 'cloudflare:workers';
 import {
   bytesToHex, fromB64Url, hexToBytes, MAX_MESSAGES_PER_SOCKET, newToken, normalizeTurnResponse, parseClientFrame,
@@ -16,12 +17,16 @@ export interface Env {
   SESSION: DurableObjectNamespace<SessionRoom>;
   LIMITER: DurableObjectNamespace<Limiter>;
   LOBBY: DurableObjectNamespace<LobbyRoom>;
+  /** Directory of short-lived six-digit pairing codes (see src/codes.ts). */
+  CODES: DurableObjectNamespace<CodeDirectory>;
   /** How long a multi-receiver lobby (one QR, many receivers) stays open. Default 900. */
   LOBBY_TTL_SECONDS?: string;
   /** Most receivers one lobby may admit (1 to 16). Default 8. */
   MAX_LOBBY_RECEIVERS?: string;
   /** Comma-separated list of origins allowed to use the API (e.g. https://user.github.io). */
   ALLOWED_ORIGINS: string;
+  /** Unset in production: six-digit routes stay off until an audited PAKE exists. "true" is for their tests only. */
+  ENABLE_CODE_ROUTES?: string;
   /** "true" only for local tests with non-browser clients that send no Origin header. */
   ALLOW_NO_ORIGIN?: string;
   PENDING_TTL_SECONDS?: string;
@@ -58,7 +63,8 @@ const json = (body: unknown, status = 200, extra: Record<string, string> = {}) =
 function originOk(req: Request, env: Env): { ok: boolean; origin: string | null } {
   const origin = req.headers.get('Origin');
   if (!origin) return { ok: env.ALLOW_NO_ORIGIN === 'true', origin: null };
-  const allowed = env.ALLOWED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean);
+  // Missing/empty configuration must fail closed without throwing a 500.
+  const allowed = (env.ALLOWED_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
   return { ok: allowed.includes(origin), origin };
 }
 
@@ -188,6 +194,56 @@ async function route(req: Request, env: Env): Promise<Response> {
     }
     const out = await stub.poll(lm[2], typeof body.pollToken === 'string' ? body.pollToken : '');
     return json(out, out.status === 'gone' ? 404 : 200, h);
+  }
+  /* ---- six-digit pairing codes: a short alias for a lobby link. Every redeem still needs the sender's approval. */
+  if (url.pathname.startsWith('/v1/codes') && env.ENABLE_CODE_ROUTES !== 'true') return json({ error: 'disabled' }, 410, h);
+  if (url.pathname === '/v1/codes' && req.method === 'POST') {
+    const text = await readSmallBody(req, MAX_JSON_BODY_BYTES);
+    if (text === null) return json({ error: 'too-large' }, 413, h);
+    let body: Record<string, unknown>;
+    try {
+      body = JSON.parse(text || '{}') as Record<string, unknown>;
+    } catch {
+      return json({ error: 'bad-request' }, 400, h);
+    }
+    const lobbyId = typeof body.lobbyId === 'string' ? body.lobbyId : '';
+    const senderToken = typeof body.senderToken === 'string' ? body.senderToken : '';
+    const joinToken = typeof body.joinToken === 'string' ? body.joinToken : '';
+    const fp = typeof body.fp === 'string' ? body.fp : '';
+    if (!/^[A-Za-z0-9_-]{43}$/.test(lobbyId) || !/^[A-Za-z0-9_-]{43}$/.test(fp) || !/^[A-Za-z0-9_-]{16,64}$/.test(senderToken) || !/^[A-Za-z0-9_-]{16,64}$/.test(joinToken)) return json({ error: 'bad-request' }, 400, h);
+    const lim = env.LIMITER.get(env.LIMITER.idFromName('global'));
+    const r = await lim.check('session', await ipHash(req));
+    if (!r.ok) return json({ error: r.reason === 'daily' ? 'service-busy' : 'rate-limited', retryAfter: r.retryAfter }, 429, { ...h, 'Retry-After': String(r.retryAfter) });
+    const bytes = fromB64Url(lobbyId);
+    let lid: DurableObjectId;
+    try {
+      if (!bytes || bytes.length !== 32) throw new Error('bad id');
+      lid = env.LOBBY.idFromString(bytesToHex(bytes));
+    } catch {
+      return json({ error: 'not-found' }, 404, h);
+    }
+    const owner = await env.LOBBY.get(lid).verifyOwner(senderToken, joinToken);
+    if (!owner.ok) return json({ error: 'unauthorized' }, 403, h);
+    const out = await env.CODES.get(env.CODES.idFromName('global')).create({ lobbyId, joinToken, fp, direct: body.direct === true }, owner.remainingMs);
+    if (!out.ok) return json({ error: 'service-busy' }, 429, { ...h, 'Retry-After': '30' });
+    return json({ code: out.code, ttlMs: Math.max(0, out.expiresAt - Date.now()) }, 201, h);
+  }
+
+  if (url.pathname === '/v1/codes/redeem' && req.method === 'POST') {
+    const text = await readSmallBody(req, 256);
+    if (text === null) return json({ error: 'too-large' }, 413, h);
+    let body: Record<string, unknown>;
+    try {
+      body = JSON.parse(text || '{}') as Record<string, unknown>;
+    } catch {
+      return json({ error: 'bad-request' }, 400, h);
+    }
+    // A malformed code is counted as a wrong guess too (inside the directory), so it cannot be used to probe for free.
+    const code = typeof body.code === 'string' && CODE_RE.test(body.code) ? body.code : 'x';
+    const out = await env.CODES.get(env.CODES.idFromName('global')).redeem(code, await ipHash(req));
+    if (out.ok) return json({ lobbyId: out.lobbyId, joinToken: out.joinToken, fp: out.fp, direct: out.direct }, 200, h);
+    if (out.error === 'not-found') return json({ error: 'not-found' }, 404, h);
+    return json({ error: out.error, retryAfter: out.retryAfter }, 429, { ...h, 'Retry-After': String(out.retryAfter) });
   }
   return json({ error: 'not-found' }, 404, h);
 }
@@ -475,6 +531,15 @@ export class LobbyRoom extends DurableObject<Env> {
     return { ok: true, claimId, pollToken };
   }
 
+  /** True only for the lobby's own sender holding both the sender token and the join token (used to register a short code). */
+  async verifyOwner(senderToken: string, joinToken: string): Promise<{ ok: true; remainingMs: number } | { ok: false }> {
+    const rec = await this.rec();
+    if (!this.live(rec)) return { ok: false };
+    const okS = /^[A-Za-z0-9_-]{16,64}$/.test(senderToken) && safeEqual(await sha256Hex(senderToken), rec.senderHash);
+    const okJ = /^[A-Za-z0-9_-]{16,64}$/.test(joinToken) && safeEqual(await sha256Hex(joinToken), rec.joinHash);
+    return okS && okJ ? { ok: true, remainingMs: rec.expiresAt - Date.now() } : { ok: false };
+  }
+
   async poll(claimId: string, pollToken: string): Promise<PollOutcome> {
     const rec = await this.rec();
     if (!this.live(rec)) return { status: 'gone' };
@@ -622,5 +687,51 @@ export class Limiter extends DurableObject<Env> {
     this.daily.set(kind, d);
     await this.ctx.storage.put(`d:${kind}`, d);
     return { ok: true };
+  }
+}
+
+/* ------------------------------------------------------------------ six-digit code directory */
+
+/**
+ * One global instance holding the active six-digit codes. Codes and the global failure timestamps are persisted (so a
+ * restart does not reset brute-force protection); per-client failure lists are derived from IP hashes and stay in memory.
+ */
+export class CodeDirectory extends DurableObject<Env> {
+  private book = new CodeBook();
+  private loaded = false;
+
+  private async load(): Promise<void> {
+    if (this.loaded) return;
+    this.book.restore(await this.ctx.storage.get<{ codes?: CodeEntry[]; globalFails?: number[] }>('c'));
+    this.loaded = true;
+  }
+  private async persist(): Promise<void> {
+    await this.ctx.storage.put('c', this.book.snapshot());
+    const next = this.book.nextExpiry();
+    if (next !== null) await this.ctx.storage.setAlarm(next + 1000);
+  }
+
+  async create(entry: Omit<CodeEntry, 'code' | 'expiresAt'>, ttlMs: number): Promise<CreateResult> {
+    await this.load();
+    const r = this.book.create(entry, Date.now(), ttlMs);
+    if (r.ok) await this.persist();
+    return r;
+  }
+
+  async redeem(code: string, ip: string): Promise<RedeemResult> {
+    await this.load();
+    const r = this.book.redeem(code, ip, Date.now());
+    await this.persist(); // a success removes the code; a failure adds to the global failure count
+    return r;
+  }
+
+  async alarm(): Promise<void> {
+    await this.load();
+    this.book.sweep(Date.now());
+    if (this.book.activeCount === 0) {
+      await this.ctx.storage.deleteAll();
+    } else {
+      await this.persist();
+    }
   }
 }

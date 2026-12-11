@@ -1,4 +1,5 @@
 import { cleanText } from '../shared/signaling-protocol';
+import { type JoinInfo } from './signal-link';
 import type { SignalingConfig } from './config';
 import { MESSAGES, SignalError, WsSignaling, type SessionTicket, type SignalingApi } from './signaling';
 
@@ -85,6 +86,16 @@ export class LobbyApi {
       return { status: 'approved', sessionId: b.sessionId, joinToken: b.joinToken };
     }
     return { status: 'pending' };
+  }
+
+  /** Six-digit-only pairing is disabled until an audited PAKE is available. */
+  async createCode(_t: LobbyTicket, _fp: string, _direct: boolean): Promise<{ code: string; ttlMs: number }> {
+    throw new SignalError('Six-digit pairing is disabled until audited PAKE authentication is available. Use the QR link instead.', 'protocol');
+  }
+
+  /** Six-digit-only pairing is disabled until an audited PAKE is available. */
+  async redeemCode(_code: string): Promise<JoinInfo> {
+    throw new SignalError('Six-digit pairing is disabled until audited PAKE authentication is available. Scan the sender QR code instead.', 'protocol');
   }
 
   /** Sender: live channel that delivers join requests and sends decisions. */

@@ -4,7 +4,8 @@ import { current, updateAppearance, exportTheme, importTheme, normalizeAppearanc
 import { sparkline } from './graph';
 import { state, updateSettings, updatePrefs } from '../app/session';
 import { requestNotifyPermission } from '../app/effects';
-import { supportsDirectoryPicker, supportsSaveFilePicker } from '../core/sink';
+import { supportsDirectoryPicker, supportsOpfs, supportsSaveFilePicker } from '../core/sink';
+import { deleteEverything } from '../app/recovery';
 import { formatBytes, formatDuration, formatSpeed } from '../core/format';
 import { clearHistory, deleteHistoryEntry, loadHistory } from '../core/store';
 import { historyToCsv, historyToJson } from '../core/exportData';
@@ -87,7 +88,7 @@ export function privacyScreen(): Screen {
       h('h2', null, 'Network contact'), p('The app loads from GitHub Pages. To connect two devices it contacts FlashDrop’s connection service (a Cloudflare Worker), which relays only the file names and sizes you are asked to approve, plus connection details such as network addresses. It sees your IP address like any web service, keeps nothing after the session ends, and never receives file contents. If public STUN is enabled in Settings, your browser also contacts Google and Cloudflare STUN servers to learn its public address. If the operator has enabled a relay (TURN) and a direct route is blocked, encrypted traffic passes through Cloudflare’s relay, which cannot read it and does not store it.'),
       h('h2', null, 'Global Direct, Local and several receivers'), p('Global Direct never uses a relay: if a direct path cannot be verified, nothing is sent. Local mode uses no service at all. With several receivers, the connection service sees only each device’s name and approval decisions, never files.'),
       h('h2', null, 'No tracking'), p('No accounts, advertising, analytics or telemetry. Nothing is sent to AI services.'),
-      h('h2', null, 'Security model'), p('The connection is encrypted by WebRTC (DTLS). The QR code carries a one-time secret and the sender’s encryption fingerprint, so the receiver only connects to the device that showed the code, even if the connection service were tampered with. A QR code works once and expires after a few minutes. Nothing is transferred until the receiver accepts, and a SHA-256 check detects corruption. FlashDrop has not been independently audited and does not add its own encryption on top of WebRTC.'))) };
+      h('h2', null, 'Security model'), p('Online and Global Direct transfers by QR code or full link add end-to-end encryption (Noise NNpsk0, ChaCha20-Poly1305) on top of WebRTC, and stop if it cannot be set up. Local mode does the same using a one-time key inside the sender’s code, so share that code only with the receiver. Six-digit codes carry no key, so they cannot complete a transfer. A SHA-256 check detects corruption. FlashDrop has not been independently audited.'))) };
 }
 
 export function aboutScreen(): Screen {
@@ -284,6 +285,13 @@ export function settingsScreen(): Screen {
   const sw = (id: string, label: string, help: string, on: boolean, change: (v: boolean) => void | Promise<void>) => { const i = h('input', { type: 'checkbox', id, checked: on }); i.onchange = () => void change(i.checked); return h('div', { class: 'switch' }, i, h('div', null, h('label', { for: id, class: 'label' }, label), h('p', { class: 'muted small' }, help))); };
   const rate = h('input', { type: 'number', id: 'set-rate', min: 0, max: 100000, step: 1, value: String(p.rateLimitMBps) });
   rate.onchange = () => updatePrefs({ rateLimitMBps: Math.max(0, Number(rate.value) || 0) });
+  const recoverySel = h('select', { id: 'set-recovery' }, ...([['auto', 'On where this browser has no save dialog'], ['always', 'On everywhere (receive into browser storage, then save)'], ['off', 'Off']] as [string, string][]).map(([v, l]) => h('option', { value: v }, l)));
+  recoverySel.value = s.recovery;
+  recoverySel.onchange = () => {
+    const v = recoverySel.value as 'off' | 'auto' | 'always';
+    updateSettings({ recovery: v });
+    if (v === 'off') void deleteEverything().then(() => toast('Resumable receiving is off. Stored partial files were deleted.'));
+  };
   const el = page('Settings', 'Saved on this device only.',
     h('div', { class: 'panel stack' }, h('h2', null, 'General'),
       field('set-name', 'Device name', name, 'Shown to the other person when you connect.'),
@@ -295,6 +303,11 @@ export function settingsScreen(): Screen {
       sw('set-adaptive', 'Adaptive chunk and buffer tuning', 'Tries nearby sizes and keeps the fastest. Never exceeds 256 KiB per message and never grows memory without a bound.', p.adaptive, (v) => updatePrefs({ adaptive: v })),
       sw('set-readahead', 'Read ahead from disk', 'Reads the next slice of the file while the current one is being sent.', p.readAhead, (v) => updatePrefs({ readAhead: v })),
       field('set-rate', 'Bandwidth limit (MB per second, 0 = unlimited)', rate, 'Keeps FlashDrop from using the whole connection. Applies to the next transfer; adaptive tuning is paused while a limit is set.')),
+    h('div', { class: 'panel stack' }, h('h2', null, 'Resumable receiving'),
+      field('set-recovery', 'Keep partial files so transfers can continue', recoverySel, supportsOpfs()
+        ? 'Received data is stored in this browser’s private storage as it arrives. If the page closes or the connection drops, you can continue later: open Recovery, connect to the sender again and have them send the same files. Partial files are deleted after 24 hours, finished unsaved files after 6 hours. Turning this off deletes everything stored now.'
+        : 'This browser cannot keep partial files in private storage, so transfers cannot continue after a restart here. Transfers still work.'),
+      h('div', { class: 'row' }, h('a', { class: 'btn', href: '#/recover' }, icon('history', 18), 'Open Recovery'), h('button', { class: 'btn danger', id: 'recovery-delete-all', onclick: () => void deleteEverything().then(() => toast('Stored partial and finished files deleted.')) }, icon('trash'), 'Delete stored files now'))),
     h('div', { class: 'panel stack' }, h('h2', null, 'While transferring'),
       sw('set-wake', 'Keep the screen awake', 'Stops the screen from sleeping during a transfer, where the browser allows it.', p.wakeLock, (v) => updatePrefs({ wakeLock: v })),
       sw('set-notify', 'Notify me when a transfer finishes', 'A system notification when this tab is in the background. Needs your permission.', p.notify, async (v) => { if (v && !(await requestNotifyPermission())) { toast('Notifications are blocked for this site in your browser.', 'error'); (document.getElementById('set-notify') as HTMLInputElement).checked = false; return updatePrefs({ notify: false }); } updatePrefs({ notify: v }); }),
@@ -374,9 +387,9 @@ export function helpScreen(): Screen {
       q('How do several receivers work?', 'Turn on “Allow several receivers” on Send. One QR code is shown; each device that scans it appears in your list and you approve it individually. Each receiver has its own progress, and one failing never stops the others. How many are fed at once depends on your device.'),
       q('The devices will not connect', 'Some networks block direct connections (many mobile carriers, schools and offices). Open Diagnostics to see what was found. In Online mode a relay is used automatically if the operator set one up.'),
       q('My QR code expired or will not scan', 'Online and Global Direct codes work for a few minutes and once. Choose Start over for a fresh one, raise screen brightness and enlarge the QR. You can also copy the pairing code and paste it on the other device.'),
-      q('The camera does not start', 'Allow camera access for this site in your browser settings. Scanning needs a working camera and a secure (https) page. You can always paste the pairing code instead.'),
+      q('The camera does not start', 'Allow camera access for this site in your browser settings. Scanning needs a working camera and a secure (https) page. You can paste the full QR pairing link instead.'),
       q('Large files fail on my phone', 'Safari and most mobile browsers cannot stream to disk, so the received file is held in memory and FlashDrop refuses transfers above that limit. Receive big files with Chrome or Edge on a computer.'),
-      q('Can I resume after a dropped connection?', 'No. A partial transfer cannot resume; reconnect and send again. You can pause and resume while the connection is alive.'),
+      q('Can I resume after a dropped connection?', 'The connection itself cannot be resumed, but the receiving device can keep what it already had in private browser storage (where the browser supports it and Resumable receiving is on). Reconnect and send the same files: FlashDrop checks the stored part against the sender’s file before skipping it, and the final SHA-256 still covers the whole file. Desktop Chrome and Edge save straight to disk by default and do not resume unless you choose "On everywhere" in Settings. Nothing about this has been tested on a real phone yet. You can also pause and resume while the connection is alive.'),
       q('How fast is it?', 'As fast as your network and devices allow, and no faster. Speeds in FlashDrop are measured, never estimated. The loopback benchmark in Tools measures only this device, not a network.'),
       q('Keyboard shortcuts', 'Press ? anywhere for the list, or Ctrl/Cmd+K for the command palette.'))) };
 }

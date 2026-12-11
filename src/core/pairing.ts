@@ -2,6 +2,7 @@ import { cleanText, type IceCandidateInit, type Manifest, type RelayMessage } fr
 import { Peer, matchesPin, STUN_SERVERS, type ConnectionPath, type PeerSignal } from './rtc';
 import { MESSAGES, SignalError, type SignalChannel, type SignalingApi } from './signaling';
 import { buildJoinLink, type JoinInfo } from './signal-link';
+import { SECURE_OVERHEAD, pskFromBase64Url, pskToBase64Url, randomPsk, secureChannel } from './secure-channel';
 import { sanitizePath } from './sanitize';
 import type { Channel } from './protocol';
 
@@ -47,6 +48,7 @@ export type ReceiverPhase = 'joining' | 'review' | 'accepted' | 'connecting' | '
 export interface PairingLike {
   readonly phase: string;
   readonly error: string;
+  readonly encrypted: boolean;
   readonly peer: Peer | null;
   readonly connectionPath: ConnectionPath;
   onChange: (() => void) | null;
@@ -66,6 +68,11 @@ abstract class PairingBase<P extends string> {
   onChange: (() => void) | null = null;
   /** Fired once when the data channel is open. */
   onConnected: ((c: Channel) => void) | null = null;
+
+  /** End-to-end key material for this connection, when the QR link carried a secret. Set before the data channel opens. */
+  protected e2e: { psk: Uint8Array; context: string; initiator: boolean } | null = null;
+  /** true once messages on `channel` are end-to-end encrypted (QR-link sessions only) */
+  encrypted = false;
 
   protected sig: SignalChannel | null = null;
   protected history: RelayMessage[] = [];
@@ -168,12 +175,28 @@ abstract class PairingBase<P extends string> {
       else this.emit();
     };
     p.onChannel = (c) => {
-      this.channel = c;
-      this.clearTimers();
-      this.setPhase(this.connectedPhase());
-      this.emit();
-      this.onConnected?.(c);
+      const e2e = this.e2e;
+      if (!e2e) {
+        c.close();
+        return this.fail('This join has no encryption key, so nothing was transferred. Scan the QR code or open the full link.');
+      }
+      p.reservedBytes = SECURE_OVERHEAD;
+      secureChannel(c, e2e).then(
+        (sc) => {
+          if (this.terminal()) { sc.close(); return; }
+          this.encrypted = sc.encrypted;
+          this.channelReady(sc);
+        },
+        (err: unknown) => this.fail(err instanceof Error ? err.message : 'Secure handshake failed.', false),
+      );
     };
+  }
+  protected channelReady(c: Channel) {
+    this.channel = c;
+    this.clearTimers();
+    this.setPhase(this.connectedPhase());
+    this.emit();
+    this.onConnected?.(c);
   }
   protected abstract connectedPhase(): P;
 
@@ -210,6 +233,8 @@ export interface SenderPairingOptions {
   certificates?: RTCCertificate[];
   rtc?: typeof RTCPeerConnection;
   connectTimeoutMs?: number;
+  /** Lobby slots: the lobby's QR key (the receiver has it from the shared QR link). Without it a fresh key is made for the join link. */
+  e2ePsk?: Uint8Array;
 }
 
 export function buildManifest(deviceName: string, files: FileDescriptor[]): Manifest {
@@ -260,7 +285,9 @@ export class SenderPairing extends PairingBase<SenderPhase> {
       });
       this.bindPeer(peer);
       const { fingerprint } = await peer.prepareOffer();
-      this.link = buildJoinLink(this.o.appBase, { id: ticket.id, token: ticket.joinToken, fp: fingerprint, ...(this.o.directOnly ? { direct: true } : {}) });
+      const psk = this.o.e2ePsk ?? randomPsk();
+      this.e2e = { psk, context: `${ticket.id}|${fingerprint}`, initiator: false };
+      this.link = buildJoinLink(this.o.appBase, { id: ticket.id, token: ticket.joinToken, fp: fingerprint, psk: pskToBase64Url(psk), ...(this.o.directOnly ? { direct: true } : {}) });
       this.phase = 'waiting';
       this.timer(ready.remainingMs, () => {
         if (this.phase === 'waiting') this.fail(MESSAGES.expired, true);
@@ -387,6 +414,7 @@ export class ReceiverPairing extends PairingBase<ReceiverPhase> {
 
   constructor(private o: ReceiverPairingOptions) {
     super();
+    if (o.join.psk) this.e2e = { psk: pskFromBase64Url(o.join.psk), context: `${o.join.id}|${o.join.fp}`, initiator: true };
   }
   protected terminal = () => ['declined', 'failed', 'closed'].includes(this.phase);
   protected failedPhase = (): ReceiverPhase => 'failed';

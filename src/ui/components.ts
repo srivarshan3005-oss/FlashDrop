@@ -271,11 +271,23 @@ export function transferView() {
         urls.length = 0;
         saves.hidden = !s.saved.length;
         if (s.saved.length) {
-          saves.append(h('div', { class: 'notice' }, icon('info'), 'This browser cannot write straight to disk, so received files are held in memory until you save them. Save them before leaving this page.'));
+          const stored = s.saved.some((f) => f.release);
+          saves.append(h('div', { class: 'notice' }, icon('info'), stored ? 'This browser cannot write straight to your chosen folder, so received files are kept in its private storage until you save them. After saving, use Free space to delete the extra copy; leftovers are also cleared automatically some hours after you close the app.' : 'This browser cannot write straight to disk, so received files are held in memory until you save them. Save them before leaving this page.'));
           for (const f of s.saved) {
             const url = URL.createObjectURL(f.blob);
             urls.push(url);
-            saves.append(h('div', { class: 'row' }, h('a', { class: 'btn', href: url, download: f.name }, icon('download'), `Save ${f.name}`), previewButton(f.blob, f.name)));
+            const row = h('div', { class: 'row' }, h('a', { class: 'btn', href: url, download: f.name }, icon('download'), `Save ${f.name}`), previewButton(f.blob, f.name));
+            if (f.release) {
+              const free = h('button', { class: 'btn ghost small', 'aria-label': `Free browser storage used by ${f.name} after saving it` }, 'Free space');
+              free.onclick = async () => {
+                free.disabled = true;
+                await f.release!();
+                row.replaceChildren(h('span', { class: 'muted' }, `${f.name}: storage freed. Receive it again if you did not save it.`));
+                toast('Browser storage freed.');
+              };
+              row.append(free);
+            }
+            saves.append(row);
           }
         }
       }

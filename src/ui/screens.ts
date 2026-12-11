@@ -1,3 +1,5 @@
+import { clearJournal, loadJournal, mismatches } from '../core/send-journal';
+import { securityLabel } from '../core/security-status';
 import type { InstallController } from '../app/install';
 import { h, icon, clear, toast } from './dom';
 import { startScanner, type Scanner } from './qr';
@@ -6,13 +8,14 @@ import { acceptIncoming, acceptTransfer, beginJoin, beginLobbyJoin, beginLobbySe
 import type { ReceiverPairing, SenderPairing } from '../core/pairing';
 import type { LocalReceiver, LocalSender } from '../core/local';
 import { LinkError, parseScan } from '../core/signal-link';
-import { createDirectorySink, createFileSink, MemorySink, supportsDirectoryPicker, supportsSaveFilePicker, type Sink } from '../core/sink';
+import { createDirectorySink, createFallbackSink, createFileSink, supportsDirectoryPicker, supportsOpfs, supportsSaveFilePicker, type Sink } from '../core/sink';
 import { formatBytes, formatDuration, formatSpeed } from '../core/format';
 import { isPotentiallyExecutable } from '../core/sanitize';
 import { storageHint } from '../core/storage';
 import type { TransferMode } from '../core/prefs';
 import { sparkline } from './graph';
 import type { Slot } from '../app/hub';
+import { forceStorage, recoveryOn, recoveryStore } from '../app/recovery';
 
 export { aboutScreen, diagnosticsScreen, helpScreen, historyDetailScreen, historyScreen, privacyScreen, settingsScreen, themeScreen, toolsScreen } from './screens2';
 
@@ -116,7 +119,10 @@ export function sendScreen(): Screen {
   const makeBtn = h('button', { class: 'btn primary', id: 'make-qr' }, 'Create QR code');
   const queueBtn = h('button', { class: 'btn', id: 'queue-btn', hidden: true, onclick: () => { queueBatch(selection.items.slice()); selection.items.length = 0; toast('Added to the queue. It sends after the current transfer.'); update(); } }, 'Add to queue');
   const clearBtn = h('button', { class: 'btn ghost', onclick: () => { selection.items.length = 0; update(); } }, 'Clear list');
-  const filesSection = h('div', { class: 'stack' }, empty, list, total, h('div', { class: 'row' }, makeBtn, queueBtn, clearBtn));
+  const journalText = h('span', null);
+  const journalNote = h('div', { class: 'notice', hidden: true, id: 'send-journal' }, journalText,
+    h('button', { class: 'btn small', onclick: () => { clearJournal(); journalNote.hidden = true; } }, 'Dismiss'));
+  const filesSection = h('div', { class: 'stack' }, journalNote, empty, list, total, h('div', { class: 'row' }, makeBtn, queueBtn, clearBtn));
 
   const code = codePanel('link');
   const restartBtn = h('button', { class: 'btn ghost', id: 'restart', onclick: () => { endSession(); update(); } }, 'Start over');
@@ -148,8 +154,10 @@ export function sendScreen(): Screen {
   const hubSlots = h('div', { class: 'slots', id: 'hub-slots' });
   const hubClose = h('button', { class: 'btn', onclick: () => { state.hub?.closeLobby(); update(); } }, 'Stop accepting new devices');
   const hubEnd = h('button', { class: 'btn danger', onclick: () => { endSession(); update(); } }, icon('x'), 'End everything');
+  const pairNote = h('p', { class: 'notice warn', id: 'pair-note' }, 'Six-digit pairing is disabled until an audited PAKE is integrated and verified. Use the QR code instead; it establishes the end-to-end encrypted session.');
+  const pairBox = h('div', { class: 'stack', id: 'pair-box', hidden: true }, pairNote);
   const hubRetry = h('button', { class: 'btn primary', hidden: true, onclick: () => { retryLast(); update(); } }, icon('refresh', 18), 'Try again');
-  const hubPanel = h('div', { class: 'panel stack', hidden: true, id: 'hub-panel' }, h('div', { class: 'row spread' }, h('h2', null, 'Several receivers'), h('div', { class: 'row' }, hubClose, hubEnd)), hubStatus, hubRetry, h('div', { id: 'hub-qr' }, hubCode.el), hubStats, hubGraph, hubSlots);
+  const hubPanel = h('div', { class: 'panel stack', hidden: true, id: 'hub-panel' }, h('div', { class: 'row spread' }, h('h2', null, 'Several receivers'), h('div', { class: 'row' }, hubClose, hubEnd)), hubStatus, hubRetry, h('div', { id: 'hub-qr' }, hubCode.el), pairBox, hubStats, hubGraph, hubSlots);
 
   makeBtn.onclick = () => {
     if (!selection.items.length) return;
@@ -182,6 +190,7 @@ export function sendScreen(): Screen {
       h('div', { class: 'row spread' }, h('strong', null, sl.name), h('span', { class: `badge ${sl.status === 'completed' ? 'ok' : bad ? 'bad' : ''}` }, SLOT_TEXT[sl.status]), ...(sl.slow ? [h('span', { class: 'badge warn' }, 'slow')] : [])),
       p ? h('div', { class: 'bar', role: 'progressbar', 'aria-label': `Progress for ${sl.name}`, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': pct }, (() => { const i = h('i'); i.style.width = `${pct}%`; return i; })()) : null,
       p ? h('div', { class: 'muted small' }, `${formatBytes(sl.status === 'completed' ? p.total : p.bytes)} of ${formatBytes(p.total)}${sl.status === 'transferring' && p.rate ? ` · ${formatSpeed(p.rate)}` : ''}${p.rtt !== null ? ` · ${p.rtt} ms` : ''}`) : null,
+      sl.pairing ? h('div', { class: 'muted small' }, securityLabel(sl.pairing)) : null,
       sl.error && bad ? h('div', { class: 'notice bad', role: 'alert' }, sl.error) : null,
       btns.length ? h('div', { class: 'row' }, ...btns) : null);
   }
@@ -207,6 +216,14 @@ export function sendScreen(): Screen {
     const busy = !!hub || (!!phase && SENDER_BUSY.includes(phase));
     makeBtn.textContent = connected ? 'Send to this device' : mode === 'local' ? 'Create local code' : state.prefs.multi ? 'Open lobby (one QR, many devices)' : 'Create QR code';
     makeBtn.disabled = !selection.items.length || busy;
+    const j = busy || state.session ? [] : loadJournal();
+    journalNote.hidden = !j.length;
+    if (j.length) {
+      const diff = mismatches(j, selection.items);
+      journalText.textContent = diff.length
+        ? `A send did not finish. To resume, select these again (missing or changed): ${diff.slice(0, 5).join(', ')} `
+        : 'These match the unfinished send. Connect to the receiver again to resume. ';
+    }
     const running = !!s?.progress && ['transferring', 'paused', 'awaiting-approval'].includes(s.progress.state);
     queueBtn.hidden = !(connected && running && selection.items.length);
     conn.hidden = !s;
@@ -236,7 +253,7 @@ export function sendScreen(): Screen {
         phase === 'connected' ? `Connected to ${name}${via}.` :
         phase === 'rejected' || phase === 'failed' ? sp.error : 'Disconnected.';
       const bad = phase === 'failed' || phase === 'rejected';
-      connStatus.textContent = txt + (!bad && local && ls.error ? ` ${ls.error}` : '');
+      connStatus.textContent = `${securityLabel(s.pairing)}. ` + txt + (!bad && local && ls.error ? ` ${ls.error}` : '');
       connStatus.className = bad ? 'notice bad' : 'label';
       w.set(bad ? 'bad' : connected ? 'linked' : 'idle', 0, name, txt);
       restartBtn.textContent = connected ? 'Disconnect' : bad ? 'Close' : 'Cancel';
@@ -252,6 +269,7 @@ export function sendScreen(): Screen {
       hubStatus.textContent = hub.phase === 'creating' ? 'Opening the lobby…' : hub.phase === 'failed' ? hub.error : hub.phase === 'open' ? `Lobby open. Up to ${hub.maxReceivers} devices; each one needs your approval. ${hub.maxConcurrent} are fed at the same time.` : hub.error || 'The lobby is closed to new devices.';
       hubRetry.hidden = hub.phase !== 'failed';
       hubClose.hidden = hub.phase !== 'open';
+      pairBox.hidden = hub.phase !== 'open';
       clear(hubStats);
       const stat = (v: string, l: string) => h('div', { class: 'stat' }, h('b', null, v), h('span', null, l));
       hubStats.append(stat(`${st.active}`, 'Receiving now'), stat(`${st.waiting}`, 'Waiting for a slot'), stat(`${st.completed}`, 'Delivered'), stat(`${st.failed}`, 'Failed'), stat(st.rate ? formatSpeed(st.rate) : '–', 'Combined speed (measured)'), stat(st.peak ? formatSpeed(st.peak) : '–', 'Peak combined'));
@@ -274,11 +292,12 @@ export function sendScreen(): Screen {
 export function receiveScreen(): Screen {
   const err = h('div', { class: 'notice bad', role: 'alert', hidden: true, id: 'recv-error' });
   const scanBtn = h('a', { class: 'btn primary', href: '#/scan', id: 'scan-btn' }, icon('scan'), 'Scan sender QR');
-  const codeIn = h('input', { type: 'text', id: 'code-input', placeholder: 'Or paste the pairing code (a link) here', 'aria-label': 'Pairing code', autocomplete: 'off' });
+  const codeIn = h('input', { type: 'text', id: 'code-input', placeholder: 'Paste the full QR pairing link here', 'aria-label': 'Pairing code', autocomplete: 'off' });
   const codeBtn = h('button', { class: 'btn', id: 'code-go', onclick: () => useCode(codeIn.value) }, 'Join');
+  const pairHelp = h('p', { class: 'notice warn' }, 'Six-digit pairing is disabled until an audited PAKE is integrated and verified. Scan the QR code or paste the full pairing link instead.');
   const localBtn = h('button', { class: 'btn', id: 'local-start', onclick: () => { beginLocalReceive(); update(); } }, icon('wifi', 18), 'Local mode (no internet)');
-  const step1 = h('div', { class: 'panel stack' }, h('h2', null, 'Scan the sender’s QR code'), h('p', { class: 'muted' }, 'On the sender’s device, open Send, choose files and show the QR code. Scan it once with this device, or paste its pairing code. You will see what is being sent and can accept or reject it.'), err,
-    h('div', { class: 'row' }, scanBtn), h('details', { class: 'faq' }, h('summary', null, 'Camera not working? Enter a pairing code or use Local mode'), h('div', { class: 'stack' }, h('div', { class: 'row' }, codeIn, codeBtn), h('p', { class: 'muted small' }, 'No internet? If both devices are on the same Wi-Fi, use Local mode and exchange two codes.'), localBtn)));
+  const step1 = h('div', { class: 'panel stack' }, h('h2', null, 'Scan the sender’s QR code'), h('p', { class: 'muted' }, 'On the sender’s device, open Send, choose files and show the QR code. Scan it once with this device, or paste the full QR pairing link. You will see what is being sent and can accept or reject it.'), err,
+    h('div', { class: 'row' }, scanBtn), h('details', { class: 'faq' }, h('summary', null, 'Camera not working? Paste a QR pairing link or use Local mode'), h('div', { class: 'stack' }, h('div', { class: 'row' }, codeIn, codeBtn), pairHelp, h('p', { class: 'muted small' }, 'No internet? If both devices are on the same Wi-Fi, use Local mode and exchange two codes.'), localBtn)));
   function useCode(text: string) {
     try {
       const r = parseScan(text.trim());
@@ -321,14 +340,16 @@ export function receiveScreen(): Screen {
     const man = rp?.manifest;
     if (!s || !man || rp?.phase !== 'review') return;
     let sink: Sink;
-    const memSink = () => new MemorySink(memLimit(), (f) => { s.saved = [...s.saved, f]; update(); });
+    const memSink = () => createFallbackSink(memLimit(), (f) => { s.saved = [...s.saved, f]; update(); }, { store: recoveryOn(state.settings) ? recoveryStore() : null, peer: peerLabel(s) });
+    const viaStorage = forceStorage(state.settings);
     try {
-      if (man.count === 1 && supportsSaveFilePicker()) sink = await createFileSink(man.files[0].path[man.files[0].path.length - 1]);
+      if (viaStorage) sink = await memSink();
+      else if (man.count === 1 && supportsSaveFilePicker()) sink = await createFileSink(man.files[0].path[man.files[0].path.length - 1]);
       else if (man.count > 1 && supportsDirectoryPicker()) sink = await createDirectorySink();
-      else sink = memSink();
+      else sink = await memSink();
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') { toast('Choose a save location to accept, or reject.', 'info'); return; }
-      sink = memSink();
+      sink = await memSink();
     }
     acceptTransfer(sink);
     update();
@@ -348,13 +369,15 @@ export function receiveScreen(): Screen {
     const o = s?.incoming;
     if (!s || !o) return;
     let sink: Sink;
+    const fallback = () => createFallbackSink(memLimit(), (f) => { s.saved = [...s.saved, f]; update(); }, { store: recoveryOn(state.settings) ? recoveryStore() : null, peer: peerLabel(s) });
     try {
-      if (o.files.length === 1 && supportsSaveFilePicker()) sink = await createFileSink(o.files[0].name);
+      if (forceStorage(state.settings)) sink = await fallback();
+      else if (o.files.length === 1 && supportsSaveFilePicker()) sink = await createFileSink(o.files[0].name);
       else if (o.files.length > 1 && supportsDirectoryPicker()) sink = await createDirectorySink();
-      else sink = new MemorySink(memLimit(), (f) => { s.saved = [...s.saved, f]; update(); });
+      else sink = await fallback();
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') { toast('Choose a save location to accept, or decline.', 'info'); return; }
-      sink = new MemorySink(memLimit(), (f) => { s.saved = [...s.saved, f]; update(); });
+      sink = await fallback();
     }
     acceptIncoming(sink);
   };
@@ -417,9 +440,10 @@ export function receiveScreen(): Screen {
       const exe = man.files.filter((f) => isPotentiallyExecutable(f.path[f.path.length - 1])).length;
       reqWarn.hidden = !exe;
       reqWarn.textContent = exe ? `${exe} item${exe === 1 ? ' is a' : 's are'} program file${exe === 1 ? '' : 's'}. FlashDrop never opens received files. Only open them if you trust the sender.` : '';
-      const direct = man.count === 1 ? supportsSaveFilePicker() : supportsDirectoryPicker();
-      const tooBig = !direct && man.total > memLimit();
-      reqStore.textContent = direct ? 'You will choose where to save. Files stream to disk.' : `This browser holds files in memory (up to ${formatBytes(memLimit())}), then you save them.`;
+      const direct = !forceStorage(state.settings) && (man.count === 1 ? supportsSaveFilePicker() : supportsDirectoryPicker());
+      const opfs = !direct && supportsOpfs();
+      const tooBig = !direct && !opfs && man.total > memLimit();
+      reqStore.textContent = direct ? 'You will choose where to save. Files stream to disk.' : opfs ? (recoveryOn(state.settings) ? 'Files are written to this browser’s private storage as they arrive, so an interrupted transfer can continue later. Then you save them. Free space is checked when you accept.' : 'Files are written to this browser’s private storage as they arrive, then you save them. Free space is checked when you accept.') : `This browser holds files in memory (up to ${formatBytes(memLimit())}), then you save them.`;
       acceptBtn.disabled = tooBig;
       if (tooBig) { reqWarn.hidden = false; reqWarn.textContent = `This transfer is bigger than this browser can hold (${formatBytes(memLimit())}). Use Chrome or Edge on a computer to receive it straight to disk, or ask the sender to send fewer files at a time.`; }
       const left = rp.remainingMs();
@@ -433,15 +457,16 @@ export function receiveScreen(): Screen {
       const exe = o.files.filter((f) => isPotentiallyExecutable(f.name)).length;
       reqWarn2.hidden = !exe;
       reqWarn2.textContent = exe ? `${exe} program file${exe === 1 ? '' : 's'}. Only open them if you trust the sender.` : '';
-      const direct = o.files.length === 1 ? supportsSaveFilePicker() : supportsDirectoryPicker();
+      const direct = !forceStorage(state.settings) && (o.files.length === 1 ? supportsSaveFilePicker() : supportsDirectoryPicker());
       const tooBig = !direct && o.total > memLimit();
       reqStore2.textContent = direct ? 'You will choose where to save.' : `This browser holds files in memory (up to ${formatBytes(memLimit())}).`;
-      acceptBtn2.disabled = tooBig;
+      acceptBtn2.disabled = tooBig || !!s.preparing;
+      if (s.preparing) reqStore2.textContent = 'Checking the part of this transfer that is already stored on this device… this can take a little while for large files.';
       if (diskKey !== o.id) { diskKey = o.id; void storageHint(o.total).then((hint) => { disk2.textContent = hint.available === null ? '' : `Browser storage estimate: about ${formatBytes(hint.available)} available${hint.enough === false ? ', which may not be enough for this transfer' : ''}. This is approximate; your real free disk space is what matters when saving to disk.`; }); }
     }
     if (s && rp && !local && (phase === 'accepted' || phase === 'connecting')) {
       const txt = `Connecting to ${rp.senderName || 'the sender'}…`;
-      status.textContent = txt;
+      status.textContent = s ? `${securityLabel(s.pairing)}. ${txt}` : txt;
       w.set('idle', 0, rp.senderName, txt);
     }
     tv.update(s);
@@ -460,7 +485,7 @@ export function pairScreen(): Screen {
     const s = state.session;
     const ph = s?.pairing.phase;
     status.append(h('h2', null, 'Current connection'));
-    status.append(s ? h('p', null, `${s.role === 'send' ? 'Sending' : 'Receiving'} (${s.mode}): ${ph === 'connected' ? `connected to ${peerLabel(s)}` : ph === 'failed' ? `failed. ${s.pairing.error}` : 'waiting to connect'}.`) : state.hub ? h('p', null, `Lobby ${state.hub.phase}, ${state.hub.slots.length} device${state.hub.slots.length === 1 ? '' : 's'}.`) : h('p', { class: 'muted' }, 'No connection yet. Start with Send or Receive.'));
+    status.append(s ? h('p', null, `${s.role === 'send' ? 'Sending' : 'Receiving'} (${s.mode}): ${ph === 'connected' ? `connected to ${peerLabel(s)}` : ph === 'failed' ? `failed. ${s.pairing.error}` : 'waiting to connect'}. ${securityLabel(s.pairing)}.`) : state.hub ? h('p', null, `Lobby ${state.hub.phase}, ${state.hub.slots.length} device${state.hub.slots.length === 1 ? '' : 's'}.`) : h('p', { class: 'muted' }, 'No connection yet. Start with Send or Receive.'));
     if (s || state.hub) status.append(h('div', { class: 'row' }, h('a', { class: 'btn', href: s?.role === 'receive' ? '#/receive' : '#/send' }, 'Open'), h('button', { class: 'btn danger', onclick: () => endSession() }, 'Disconnect')));
   };
   const el = page('How pairing works', 'Three ways to connect, one idea: the files never touch a server.',
@@ -518,7 +543,7 @@ export function transferScreen(): Screen {
     const p = s?.progress;
     retry.hidden = !(p && s?.role === 'send' && (p.state === 'failed' || p.state === 'cancelled'));
     clear(retry);
-    if (!retry.hidden) retry.append(icon('info'), h('span', null, 'Partial transfers cannot resume. ', h('button', { class: 'btn small', onclick: () => { retryLast(); } }, 'Reconnect and send again')));
+    if (!retry.hidden) retry.append(icon('info'), h('span', null, 'The connection did not survive, so a new one is needed. If the receiving device kept the part it already had (see Recovery), only the rest is sent. ', h('button', { class: 'btn small', onclick: () => { retryLast(); } }, 'Reconnect and send again')));
     tv.update(s);
   };
   const el = page('Active transfer', null, emptyEl, wrap);

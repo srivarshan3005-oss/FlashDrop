@@ -68,9 +68,10 @@ describe('Global Direct: direct-only policy', () => {
     hub.turn = [{ urls: 'turn:turn.example:3478', username: 'u', credential: 'c' }]; // a relay IS available...
     const sender = new SenderPairing({ api: hub, appBase: APP, deviceName: 'Laptop', files: [{ path: ['x.bin'], size: 1000, type: '' }], useStun: false, directOnly: true, rtc, connectTimeoutMs: 20_000 });
     await sender.start();
-    expect(sender.link.endsWith('.d')).toBe(true);
+    expect(/\.d\.k[\w-]{43}$/.test(sender.link)).toBe(true); // direct marker, then the end-to-end key
     const join = parseJoinLink(sender.link, APP);
     expect(join.direct).toBe(true);
+    expect(join.psk).toMatch(/^[\w-]{43}$/);
     const receiver = new ReceiverPairing({ api: hub, join, deviceName: 'Phone', useStun: false, rtc, connectTimeoutMs: 20_000 });
     await receiver.start();
     await until(() => receiver.phase === 'review', 5000);
@@ -140,8 +141,8 @@ describe('SenderHub: one lobby, several independent receivers', () => {
     const outs = new Map<string, { sink: ReturnType<typeof memSink>; rp: ReceiverPairing }>();
     for (const s of hub.slots) {
       const j = lobby.joins.get(s.id)!;
-      const fp = s.pairing!.link.split('.').slice(-1)[0];
-      const rp = new ReceiverPairing({ api: sig, join: { id: j.id, token: j.token, fp }, deviceName: s.name, useStun: false, rtc, connectTimeoutMs: 20_000 });
+      const pj = parseJoinLink(s.pairing!.link, APP); // fingerprint and the lobby's end-to-end key, as a QR scan delivers them
+      const rp = new ReceiverPairing({ api: sig, join: { id: j.id, token: j.token, fp: pj.fp, psk: pj.psk }, deviceName: s.name, useStun: false, rtc, connectTimeoutMs: 20_000 });
       const sink = memSink();
       rp.onConnected = (ch) => { const r = new Receiver(ch); r.onOffer = () => r.accept(sink.sink); };
       await rp.start();

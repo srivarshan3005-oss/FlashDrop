@@ -1,6 +1,7 @@
-import type { Channel } from '../core/protocol';
+import type { Channel, FileMeta } from '../core/protocol';
+import { clearJournal, saveJournal } from '../core/send-journal';
 import { Receiver, Sender, type IncomingOffer, type Progress, type SendItem, type SenderOptions } from '../core/transfer';
-import type { ReceivedFile, Sink } from '../core/sink';
+import type { ReceivedFile, ResumeCandidate, Sink } from '../core/sink';
 import { addHistory, loadSettings, saveSettings, type HistoryEntry, type Settings } from '../core/store';
 import { signalingConfig } from '../core/config';
 import { matchesApproved, ReceiverPairing, SenderPairing, type PairingLike, type ReceiverManifest } from '../core/pairing';
@@ -14,6 +15,8 @@ import { SenderHub } from './hub';
 export type Role = 'send' | 'receive';
 
 export interface Session {
+  /** true while stored data for an incoming transfer is being verified */
+  preparing?: boolean;
   role: Role;
   /** the one-scan pairing: sender creates the QR, receiver joins it */
   mode: TransferMode;
@@ -64,6 +67,7 @@ export function notify() {
 }
 
 export interface LobbyWait {
+  /** Set when the join came from a six-digit code: the key check the receiver should compare with the sender's screen. */
   phase: 'claiming' | 'waiting' | 'rejected' | 'failed';
   error: string;
   cancel: boolean;
@@ -254,6 +258,7 @@ function startSending(s: Session) {
   if (!s.channel) return;
   const sender = new Sender(s.channel, s.items, senderOptions(s.pairing.peer));
   s.sender = sender;
+  saveJournal(s.items);
   wireMessages(s, sender);
   if (s.mode === 'local') sender.sendHello(state.settings.deviceName);
   s.startedAt = Date.now();
@@ -337,7 +342,7 @@ function armReceiver(s: Session) {
           s.savedNames.push(name);
           notify();
         };
-        r.accept(ap.sink); // the user already approved exactly these files
+        void acceptWithResume(s, r, ap.sink, o.files); // the user already approved exactly these files
       } else r.reject('The files did not match what was approved.');
     }
     notify();
@@ -356,6 +361,26 @@ function armReceiver(s: Session) {
   };
 }
 
+/** Offer any stored copy of these files to the sender (which verifies it) before accepting. */
+async function acceptWithResume(s: Session, r: Receiver, sink: Sink, files: FileMeta[]) {
+  let cands: ResumeCandidate[];
+  s.preparing = true;
+  notify();
+  try {
+    cands = (await sink.prepareResume?.(files)) ?? [];
+  } catch {
+    cands = []; // unreadable stored data: the transfer simply starts from the beginning
+  }
+  s.preparing = false;
+  r.accept(sink, cands);
+  notify();
+}
+
+/** The page is closing: let the receiving transfer keep what it has (best effort). */
+export function suspendReceiving() {
+  state.session?.receiver?.suspendForUnload();
+}
+
 export function acceptIncoming(sink: Sink) {
   const s = state.session;
   if (!s?.receiver || !s.incoming) return;
@@ -364,7 +389,7 @@ export function acceptIncoming(sink: Sink) {
     notify();
   };
   s.startedAt = Date.now();
-  s.receiver.accept(sink);
+  void acceptWithResume(s, s.receiver, sink, s.incoming.files);
 }
 
 export function declineIncoming() {
@@ -377,6 +402,7 @@ function record(s: Session, direction: 'sent' | 'received') {
   const p = s.progress;
   if (!p || s.recorded || !['completed', 'rejected', 'cancelled', 'failed'].includes(p.state)) return;
   if (!p.files.length) return;
+  if (direction === 'sent' && p.state === 'completed') clearJournal();
   s.recorded = true;
   const dur = Date.now() - s.startedAt;
   const entry: HistoryEntry = {
@@ -389,7 +415,7 @@ function record(s: Session, direction: 'sent' | 'received') {
     total: p.total,
     error: p.error,
     durationMs: p.state === 'completed' ? dur : undefined,
-    avgRate: p.state === 'completed' && dur > 0 ? Math.round((p.total / dur) * 1000) : undefined,
+    avgRate: p.state === 'completed' && dur > 0 ? Math.round((Math.max(0, p.total - (p.resumed ?? 0)) / dur) * 1000) : undefined,
   };
   addHistory(entry, state.settings.historyDays);
 }
@@ -397,6 +423,11 @@ function record(s: Session, direction: 'sent' | 'received') {
 /* ------------------------------------------------------------ multi-receiver */
 
 const lobbyApi = () => new LobbyApi(signalingConfig);
+
+/** Six-digit joining stays fail-closed until an audited PAKE is integrated and protocol-bound. */
+export async function joinWithPairingCode(_input: string): Promise<never> {
+  throw new Error('Six-digit pairing is disabled until audited PAKE authentication is available. Scan the sender QR code instead.');
+}
 
 /** Sender: open a lobby (one QR, many receivers). */
 export function beginLobbySend(items: SendItem[]): SenderHub {
@@ -450,7 +481,7 @@ export function beginLobbyJoin(info: JoinInfo) {
         }
         if (r.status === 'approved') {
           state.lobbyWait = null;
-          return void beginJoin({ id: r.sessionId, token: r.joinToken, fp: info.fp, ...(info.direct ? { direct: true } : {}) });
+          return void beginJoin({ id: r.sessionId, token: r.joinToken, fp: info.fp, ...(info.direct ? { direct: true } : {}), ...(info.psk ? { psk: info.psk } : {}) });
         }
         await new Promise((res) => setTimeout(res, 1500));
       }

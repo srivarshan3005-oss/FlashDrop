@@ -22,37 +22,45 @@ export interface JoinInfo {
   fp: string;
   /** Global Direct: the link was made in direct-only mode, so this device must also refuse any relay */
   direct?: boolean;
+  /** End-to-end key (43 base64url chars) carried in the QR link's fragment. Never sent to any server. Absent for six-digit-code joins. */
+  psk?: string;
 }
 
 export class LinkError extends Error {}
 
-const HASH_RE = /^#\/join\/([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})(\.d)?$/;
-const LOBBY_RE = /^#\/lobby\/([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})(\.d)?$/;
+const HASH_RE = /^#\/join\/([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})(\.d)?(?:\.k([A-Za-z0-9_-]{43}))?$/;
+const LOBBY_RE = /^#\/lobby\/([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})(\.d)?(?:\.k([A-Za-z0-9_-]{43}))?$/;
 
 export function appBaseUrl(): string {
   return `${location.origin}${import.meta.env.BASE_URL}`;
 }
 
+const pskPart = (j: JoinInfo): string => {
+  if (j.psk === undefined) return '';
+  if (!/^[A-Za-z0-9_-]{43}$/.test(j.psk)) throw new LinkError('Invalid key.');
+  return `.k${j.psk}`;
+};
+
 export function buildJoinLink(appBase: string, j: JoinInfo): string {
   if (!ID_RE.test(j.id) || !TOKEN_RE.test(j.token) || !FP_RE.test(j.fp)) throw new LinkError('Invalid session values.');
-  return `${appBase}#/join/${j.id}.${j.token}.${j.fp}${j.direct ? '.d' : ''}`;
+  return `${appBase}#/join/${j.id}.${j.token}.${j.fp}${j.direct ? '.d' : ''}${pskPart(j)}`;
 }
 
 /** The single QR link of a multi-receiver lobby. Same shape as a join link, but the token is multi-use. */
 export function buildLobbyLink(appBase: string, j: JoinInfo): string {
   if (!ID_RE.test(j.id) || !TOKEN_RE.test(j.token) || !FP_RE.test(j.fp)) throw new LinkError('Invalid lobby values.');
-  return `${appBase}#/lobby/${j.id}.${j.token}.${j.fp}${j.direct ? '.d' : ''}`;
+  return `${appBase}#/lobby/${j.id}.${j.token}.${j.fp}${j.direct ? '.d' : ''}${pskPart(j)}`;
 }
 
 /** Parse a "#/join/..." hash. Returns null when the hash is not a join link. */
 export function parseJoinHash(hash: string): JoinInfo | null {
   const m = HASH_RE.exec(hash);
-  return m ? { id: m[1], token: m[2], fp: m[3], ...(m[4] ? { direct: true } : {}) } : null;
+  return m ? { id: m[1], token: m[2], fp: m[3], ...(m[4] ? { direct: true } : {}), ...(m[5] ? { psk: m[5] } : {}) } : null;
 }
 
 export function parseLobbyHash(hash: string): JoinInfo | null {
   const m = LOBBY_RE.exec(hash);
-  return m ? { id: m[1], token: m[2], fp: m[3], ...(m[4] ? { direct: true } : {}) } : null;
+  return m ? { id: m[1], token: m[2], fp: m[3], ...(m[4] ? { direct: true } : {}), ...(m[5] ? { psk: m[5] } : {}) } : null;
 }
 
 /** What a scanned QR code means: a one-to-one join link or a multi-receiver lobby link. */

@@ -1,0 +1,24 @@
+# XcodeGen spec (free, open source: https://github.com/yonaskolb/XcodeGen). On a Mac:  brew install xcodegen && xcodegen && open FlashDrop.xcodeproj
+# Build the web app first:  npm ci && npx vite build --base=/FlashDrop/ --outDir native/ios/web   (from the repo root)
+name: FlashDrop
+options: { bundleIdPrefix: org.flashdrop, deploymentTarget: { iOS: "16.0" } }
+targets:
+  FlashDrop:
+    type: application
+    platform: iOS
+    sources:
+      - path: FlashDrop
+      - path: web
+        type: folder      # bundled web app, copied as a folder reference
+        buildPhase: resources
+    info:
+      path: FlashDrop/Info.plist
+      properties:
+        NSCameraUsageDescription: "FlashDrop uses the camera only to scan a pairing QR code. Nothing is recorded or sent."
+        UILaunchScreen: {}
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.flashdrop.app
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: 1

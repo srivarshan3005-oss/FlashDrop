@@ -1,5 +1,7 @@
+import { clearJournal, saveJournal } from '../core/send-journal';
 import { SenderPairing } from '../core/pairing';
 import { buildLobbyLink, type JoinInfo } from '../core/signal-link';
+import { pskToBase64Url, randomPsk } from '../core/secure-channel';
 import { createSharedCertificate } from '../core/rtc';
 import type { LobbyApi, LobbyChannel, LobbyClaim } from '../core/lobby';
 import type { SessionTicket, SignalingApi } from '../core/signaling';
@@ -33,7 +35,7 @@ export interface Slot {
 }
 
 export interface HubDeps {
-  lobbyApi: Pick<LobbyApi, 'create' | 'openSender'>;
+  lobbyApi: Pick<LobbyApi, 'create' | 'openSender'> & Partial<Pick<LobbyApi, 'createCode'>>;
   slotApi: (ticket: SessionTicket) => SignalingApi;
   appBase: string;
   deviceName: string;
@@ -81,6 +83,8 @@ export class SenderHub {
   private agg = new Samples(120);
   private lastAgg = 0;
   private slowSince = new Map<string, number>();
+  /** End-to-end key for this lobby; it travels only in the QR link's fragment. */
+  private psk = randomPsk();
 
   constructor(private deps: HubDeps, readonly items: SendItem[]) {
     this.maxConcurrent = deps.maxConcurrent ?? maxConcurrentReceivers(typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : undefined, typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory : undefined);
@@ -114,7 +118,7 @@ export class SenderHub {
           this.emit();
         }
       };
-      const info: JoinInfo = { id: t.id, token: t.joinToken, fp: shared.fingerprint, ...(this.deps.direct ? { direct: true } : {}) };
+      const info: JoinInfo = { id: t.id, token: t.joinToken, fp: shared.fingerprint, psk: pskToBase64Url(this.psk), ...(this.deps.direct ? { direct: true } : {}) };
       this.link = buildLobbyLink(this.deps.appBase, info);
       this.phase = 'open';
       this.emit();
@@ -126,6 +130,11 @@ export class SenderHub {
   }
 
   /* ------------------------------------------------------------ join requests */
+
+  /** Six-digit-only pairing remains disabled until a vetted PAKE is integrated. */
+  async pairingCode(): Promise<{ code: string; ttlMs: number; keyCheck: string }> {
+    throw new Error('Six-digit pairing is disabled until audited PAKE authentication is available. Use the QR link instead.');
+  }
 
   private slot(id: string) {
     return this.slots.find((s) => s.id === id);
@@ -175,6 +184,7 @@ export class SenderHub {
       useStun: this.deps.useStun,
       directOnly: this.deps.direct,
       certificates: this.cert ? [this.cert] : undefined,
+      e2ePsk: this.psk,
       rtc: this.deps.rtc,
       connectTimeoutMs: this.deps.connectTimeoutMs,
     });
@@ -197,6 +207,7 @@ export class SenderHub {
       if (FINAL.includes(s.status)) return;
       s.status = 'connected';
       s.sender = new Sender(ch, this.items, this.deps.senderOptions?.(pairing.peer) ?? (pairing.peer ? { maxMessageSize: pairing.peer.maxMessageSize } : {}));
+      saveJournal(this.items);
       this.pump();
       this.emit();
     };
@@ -239,6 +250,8 @@ export class SenderHub {
       const map = { completed: 'completed', failed: 'failed', cancelled: 'cancelled', rejected: 'rejected' } as const;
       const next = (map as Record<string, SlotStatus>)[end] ?? 'failed';
       this.mark(s.id, next, s.progress.error ?? '');
+      // Keep the journal while any receiver could still need these files again.
+      if (next === 'completed' && this.slots.every((x) => ['completed', 'rejected', 'removed'].includes(x.status))) clearJournal();
       s.pairing?.releaseSignaling();
     });
   }

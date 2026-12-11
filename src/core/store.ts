@@ -7,6 +7,8 @@ export interface Settings {
   chunkKiB: number;
   /** Days to keep history entries; 0 = do not keep history. */
   historyDays: number;
+  /** off: never keep partial files; auto: keep them where the browser has no save dialog; always: keep them everywhere. */
+  recovery: 'off' | 'auto' | 'always';
 }
 
 export interface HistoryEntry {
@@ -43,7 +45,7 @@ export function defaultDeviceName(): string {
 }
 
 export function loadSettings(): Settings {
-  const def: Settings = { deviceName: defaultDeviceName(), theme: 'system', useStun: true, chunkKiB: 64, historyDays: 30 };
+  const def: Settings = { deviceName: defaultDeviceName(), theme: 'system', useStun: true, chunkKiB: 64, historyDays: 30, recovery: 'auto' };
   const s = storage();
   if (!s) return def;
   try {
@@ -62,6 +64,7 @@ export function loadSettings(): Settings {
       useStun: current === null ? true : o.useStun === true,
       chunkKiB: [16, 32, 64, 128, 256].includes(o.chunkKiB as number) ? (o.chunkKiB as number) : 64,
       historyDays: [0, 1, 7, 30, 365].includes(o.historyDays as number) ? (o.historyDays as number) : 30,
+      recovery: o.recovery === 'off' || o.recovery === 'always' ? o.recovery : 'auto',
     };
     if (current === null) saveSettings(settings);
     return settings;

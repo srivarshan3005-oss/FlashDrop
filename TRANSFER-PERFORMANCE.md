@@ -27,3 +27,31 @@ What this shows: integrity verified at every size, and memory stays flat (heap a
 
 ## In the app
 The Tools screen has a loopback benchmark that runs in your browser (also labelled loopback) and every transfer shows measured speed, peak, latency and chunk size.
+
+## Stage 1 audit (this change)
+
+**Evidence gathered.** Source trace of `src/core/transfer.ts`, `sink.ts`, `tuner.ts`, `rtc.ts`, `ui/screens.ts`; baseline loopback runs; SHA-256 microbenchmark; two screenshots of real transfers (laptop to phone about 2.09 MB/s with a 3.23 MB/s peak; phone to laptop 383 KB/s to 933 KB/s with 2.18 to 5.63 MB/s peaks). **No real-device benchmark was run by the author of this change.**
+
+| Finding | Where | Evidence | Status |
+|---|---|---|---|
+| Receiver flow control was stop-and-go: one `pause` at 8 MiB queued, `resume` at 2 MiB, so the sender went fully idle and the SCTP window could restart cold. The graphs in the screenshots oscillate in that way. | `transfer.ts` `Receiver.enqueue` | code reading; screenshots | **Hypothesis, not proven on hardware.** Replaced by a cumulative-ACK window (below). |
+| Progress and speed were computed on the sender as `sent - bufferedAmount`, i.e. bytes that left the send buffer, not bytes the receiver stored. | `Sender.delivered()` | code reading | Fixed: progress is receiver-committed bytes when the receiver acks; old receivers keep the old estimate. |
+| Receiver showed no chunk size ("-"). | `Base.chunkNow` never set on `Receiver` | screenshots; code | Fixed. |
+| Browsers without a save dialog (Chrome on Android) buffered the whole file as JS memory chunks, capped by `deviceMemory`. | `ui/screens.ts` `memLimit`, `MemorySink` | code reading | New OPFS sink writes to private storage in 1 MiB blocks; memory stays bounded. **Not tested on a phone.** Which sink the phone in the screenshots used is unknown. |
+| Data-path progress callbacks ran on every chunk (snapshot copies 120 samples each time). | `Sender.run`, `Receiver.handle` | code reading | Throttled to 10 per second; a unit test bounds the call count. |
+| SHA-256 is not the bottleneck at the observed speeds. | `@noble/hashes` | about 196 MB/s in Node on the test VM (phones are slower, still far above 2 MB/s) | No change. A hashing worker is **not justified by this evidence** and was not added. |
+| "Direct" in the UI includes server-reflexive candidates; it means no relay, not same-LAN. | `core/diagnostics.ts` `analyzeStats` | code reading | Not changed. Check Diagnostics for host/host if you expect a local path. |
+| Phone hotspots can cap tethering throughput or run on 2.4 GHz. | outside the app | not measurable here | Test both devices on the same ordinary Wi-Fi router to separate this from the app. |
+
+**What changed.** The receiver sends cumulative `ack` messages (every 512 KiB, at every file end, and once on accept). The sender keeps at most 6 MiB un-acked, below the receiver's 8 MiB emergency pause, so a current sender never trips the pause. Old peers ignore `ack`; a current sender talking to an old receiver falls back to the previous behaviour (tested). Storage errors such as a full disk now fail the transfer with a clear message.
+
+**Measured effect (loopback, werift, this VM, 100 MB, same machine, original commit vs modified):** original 7.3 to 7.7 s; modified 7.5 to 8.6 s. That is no measurable difference, which is expected: this setup is limited by the JavaScript WebRTC stack on one core and has no stalls to remove. **It does not show whether the real-device problem is fixed.** The new unit tests prove the window bounds in-flight data and that progress is receiver-committed; they do not prove higher speed.
+
+**Not run:** any real phone or laptop, Wi-Fi or hotspot test, Playwright end-to-end tests (browser download blocked in the build environment), Windows PowerShell execution, 1 GiB and larger runs after the change.
+
+## Two-device test procedure (do this on your devices)
+1. Open the deployed app on both devices. Send a 100 MB file each way over the same Wi-Fi router, then over the hotspot. Write down the final speed shown, the chunk size, and the Diagnostics candidate types.
+2. Repeat each case three times and keep the median.
+3. Compare with the previous version of the app under the same conditions. Report the numbers before drawing any conclusion.
+
+`.\scripts\bench.ps1 -SizesMB 10,100 -Trials 3` runs the loopback benchmark and prints the median of receiver-committed throughput.

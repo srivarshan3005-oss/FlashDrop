@@ -10,6 +10,8 @@ import { state } from '../../src/app/session';
 import { current, DEFAULT_APPEARANCE, updateAppearance } from '../../src/ui/appearance';
 import { createWindow } from '../../src/ui/windows';
 import { openPalette } from '../../src/ui/palette';
+import { recoverScreen } from '../../src/ui/recover';
+import { shareScreen } from '../../src/ui/share';
 import { makeFile } from './helpers';
 
 const q = <T extends HTMLElement>(root: ParentNode, sel: string) => root.querySelector(sel) as T;
@@ -182,5 +184,53 @@ describe('tools', () => {
     q<HTMLInputElement>(s.el, '#verify-expected').value = '0'.repeat(64);
     click(q(s.el, '#verify-go'));
     await vi.waitFor(() => expect(q(s.el, '#verify-result')?.textContent).toMatch(/No match/));
+  });
+});
+
+describe('recovery UI', () => {
+  it('the recovery screen builds and explains when the browser has no private storage (happy-dom has none)', () => {
+    const el = recoverScreen().el;
+    document.body.append(el);
+    expect(el.textContent).toContain('cannot keep partial files');
+    expect(el.textContent).toContain('How resuming works');
+  });
+  it('settings offers the three recovery modes and a delete button', () => {
+    const el = settingsScreen().el;
+    document.body.append(el);
+    const sel = q<HTMLSelectElement>(el, '#set-recovery');
+    expect([...sel.options].map((o) => o.value)).toEqual(['auto', 'always', 'off']);
+    expect(q(el, '#recovery-delete-all')).toBeTruthy();
+  });
+});
+
+describe('share screen', () => {
+  it('builds, and with no screen capture available says so and keeps Start disabled', () => {
+    const el = shareScreen().el;
+    document.body.append(el);
+    expect(q<HTMLButtonElement>(el, '#share-start').disabled).toBe(true);
+    expect(q(el, '#share-status').textContent).toContain('cannot share its screen');
+    expect(q(el, '#watch-offer')).toBeTruthy();
+    expect(el.textContent).toContain('view only');
+  });
+
+  it('releases the capture again if the connection cannot be created (no WebRTC here)', async () => {
+    const track = { kind: 'video', stopped: false, contentHint: '', addEventListener() {}, stop() { this.stopped = true; }, getSettings: () => ({ displaySurface: 'monitor' }) };
+    const stream = { getTracks: () => [track], getVideoTracks: () => [track] };
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getDisplayMedia: async () => stream } });
+    const scr = shareScreen();
+    document.body.append(scr.el);
+    click(q(scr.el, '#share-start'));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(track.stopped).toBe(true); // nothing keeps capturing after the failure
+    expect(q<HTMLButtonElement>(scr.el, '#share-start').disabled).toBe(false);
+    scr.destroy?.();
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
+  });
+
+  it('the Stop button is hidden until a share is ready', () => {
+    const el = shareScreen().el;
+    document.body.append(el);
+    expect(q<HTMLButtonElement>(el, '#share-stop').hidden).toBe(true);
+    expect(q<HTMLButtonElement>(el, '#watch-stop').hidden).toBe(true);
   });
 });

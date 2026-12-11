@@ -260,3 +260,27 @@ test('Global Direct with the forced-relay switch still refuses to relay (policy 
   expect(await turnCalls()).toBe(before);
   await a.ctx.close(); await b.ctx.close();
 });
+
+test('Six-digit lobby pairing remains disabled until audited PAKE is available', async ({ browser }) => {
+  const a = await open(browser, 'Code sender');
+  const data = randomBytes(32_000);
+  await pick(a.page, data);
+  await a.page.locator('#opt-multi').check();
+  await a.page.getByRole('button', { name: /Open lobby/ }).click();
+  await expect(a.page.locator('#pair-box')).toBeVisible({ timeout: 20_000 });
+  await expect(a.page.locator('#pair-note')).toContainText(/disabled until an audited PAKE/i);
+  await expect(a.page.locator('#pair-code-btn')).toHaveCount(0);
+  await a.ctx.close();
+});
+
+test('Six-digit receiver entry is unavailable; QR link and local mode remain available', async ({ browser }) => {
+  const r = await open(browser, 'Code receiver');
+  await go(r.page, '#/receive');
+  await r.page.locator('summary', { hasText: 'Camera not working' }).click();
+  await expect(r.page.getByText(/Six-digit pairing is disabled until an audited PAKE/i)).toBeVisible();
+  await expect(r.page.locator('#pair6')).toHaveCount(0);
+  await expect(r.page.locator('#pair6-go')).toHaveCount(0);
+  await expect(r.page.locator('#code-input')).toBeVisible();
+  await expect(r.page.locator('#local-start')).toBeVisible();
+  await r.ctx.close();
+});

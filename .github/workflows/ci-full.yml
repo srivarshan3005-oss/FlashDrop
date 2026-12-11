@@ -1,9 +1,6 @@
-name: CI and deploy to GitHub Pages
+name: Full CI (manual - needs a signaling Worker URL for the deploy part)
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:

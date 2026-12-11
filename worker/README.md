@@ -95,3 +95,6 @@ npm test           # 21 integration tests against real workerd (wrangler dev); n
 - Signaling stays open during a transfer only for ICE restart; sessions are deleted after the first transfer finishes, 10 minutes after join at the latest. An ICE restart after that is not possible, and the app then reports the connection as lost.
 - The per-IP rate limit state is in memory and may reset if the Limiter object is evicted. The daily counters are persisted.
 - Cloudflare's free-plan terms and prices can change.
+
+## Six-digit pairing codes
+`POST /v1/codes` (sender, needs lobby sender and join tokens) and `POST /v1/codes/redeem` (receiver). Backed by the `CodeDirectory` Durable Object, added by migration `v3` (adds one class, changes nothing existing). Rules and limits: `../docs/PAIRING-CODES.md`. Logic tests: `npm run test:codes`.

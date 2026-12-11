@@ -10,7 +10,7 @@ let lock: WakeLockLike | null = null;
 let lastKey = '';
 const doneSeen = new Set<string>();
 
-function activeProgress(): { pct: number; active: boolean } {
+export function activeProgress(): { pct: number; active: boolean } {
   const h = state.hub;
   if (h) {
     const st = h.stats();

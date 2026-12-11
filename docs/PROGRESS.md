@@ -1,6 +1,6 @@
 # Progress and handoff
 
-All planned implementation is finished. The authoritative statements are:
+**This project is not finished.** Authoritative status is in [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md) and the requirement matrix in [TRACEABILITY.md](TRACEABILITY.md). The QR/Local secure-channel source is implemented; six-digit-only pairing is disabled pending audited PAKE; native projects remain unbuilt/unverified; and the full real test suite has not been run on the current revision. Other statements:
 
 - what each feature does and how it was verified: [FEATURES.md](../FEATURES.md)
 - what was run, what failed and what was not run: [TEST-REPORT.md](TEST-REPORT.md)
@@ -16,4 +16,4 @@ All planned implementation is finished. The authoritative statements are:
 
 ## Ideas, not planned
 
-Resume after a dropped connection; translations; per-session relay byte accounting.
+Translations; per-session relay byte accounting; resuming a *send* (only receiving resumes today, see [RECOVERY.md](RECOVERY.md)). The broader catalogue is in [ROADMAP.md](ROADMAP.md).

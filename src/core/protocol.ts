@@ -15,10 +15,23 @@ export interface FileMeta {
   type: string;
 }
 
+export interface ResumeOffer {
+  id: number;
+  offset: number;
+  sha256: string;
+}
+/** Most resume entries one accept message may carry (keeps it far below MAX_CONTROL_MESSAGE). */
+export const MAX_RESUME_ENTRIES = 2000;
+
 export type Msg =
   | { t: 'hello'; v: number; name: string }
   | { t: 'offer'; id: string; chunk: number; files: FileMeta[]; total: number }
-  | { t: 'accept' }
+  /** `resume` (optional): stored bytes the receiver can continue from, each with the SHA-256 of exactly those bytes. */
+  | { t: 'accept'; resume?: ResumeOffer[] }
+  /** Sender's answer to `resume`: the offsets it verified against its own file. Anything not listed restarts from zero. */
+  | { t: 'resume-plan'; files: { id: number; offset: number }[] }
+  /** Keep-alive while a peer is busy verifying stored data, so the other side's stall timer does not fire. */
+  | { t: 'working' }
   | { t: 'reject'; reason?: string }
   | { t: 'file-start'; id: number }
   | { t: 'file-end'; id: number; sha256: string }
@@ -27,6 +40,8 @@ export type Msg =
   | { t: 'resume' }
   | { t: 'cancel'; reason?: string }
   | { t: 'done' }
+  /** Receiver progress: cumulative bytes (all files) already handed to storage. Optional; old peers ignore it. */
+  | { t: 'ack'; bytes: number }
   | { t: 'ping'; n: number; ts: number }
   | { t: 'pong'; n: number; ts: number }
   | { t: 'text'; id: string; text: string };
@@ -77,7 +92,31 @@ export function parseMsg(raw: string, limits: { maxTotal?: number } = {}): Msg {
       if (limits.maxTotal !== undefined && sum > limits.maxTotal) throw new ProtocolError('Transfer exceeds size limit');
       return { t: 'offer', id: m.id, chunk: m.chunk, files, total: sum };
     }
-    case 'accept':
+    case 'accept': {
+      if (m.resume === undefined) return { t: 'accept' };
+      if (!Array.isArray(m.resume) || m.resume.length > MAX_RESUME_ENTRIES) break;
+      const resume: ResumeOffer[] = [];
+      const ids = new Set<number>();
+      for (const e of m.resume as Record<string, unknown>[]) {
+        if (!e || !isInt(e.id) || !isInt(e.offset) || e.offset === 0 || typeof e.sha256 !== 'string' || !HEX64.test(e.sha256) || ids.has(e.id)) throw new ProtocolError('Invalid resume entry');
+        ids.add(e.id);
+        resume.push({ id: e.id, offset: e.offset, sha256: e.sha256 });
+      }
+      return resume.length ? { t: 'accept', resume } : { t: 'accept' };
+    }
+    case 'resume-plan': {
+      if (!Array.isArray(m.files) || m.files.length > MAX_RESUME_ENTRIES) break;
+      const files: { id: number; offset: number }[] = [];
+      const ids = new Set<number>();
+      for (const e of m.files as Record<string, unknown>[]) {
+        if (!e || !isInt(e.id) || !isInt(e.offset) || ids.has(e.id)) throw new ProtocolError('Invalid recovery plan');
+        ids.add(e.id);
+        files.push({ id: e.id, offset: e.offset });
+      }
+      return { t: 'resume-plan', files };
+    }
+    case 'working':
+      return { t: 'working' };
     case 'pause':
     case 'resume':
     case 'done':
@@ -92,6 +131,9 @@ export function parseMsg(raw: string, limits: { maxTotal?: number } = {}): Msg {
     case 'text':
       if (!isStr(m.id, 64) || !isStr(m.text, MAX_TEXT_CHARS)) break;
       return { t: 'text', id: m.id, text: cleanMessageText(m.text) };
+    case 'ack':
+      if (!isInt(m.bytes)) break;
+      return { t: 'ack', bytes: m.bytes };
     case 'file-start':
       if (!isInt(m.id)) break;
       return { t: 'file-start', id: m.id };

@@ -22,14 +22,32 @@ function Invoke-Native {
   return [int]$global:LASTEXITCODE
 }
 
-# True when something is already listening on the TCP port (127.0.0.1 / ::1 / all interfaces).
+# True when something is already listening on the TCP port, on ANY address (IPv4, IPv6, loopback or all interfaces).
+# Reads the operating system's list of listeners instead of trying to bind, so a server bound only to ::1 (Vite's default
+# for "localhost" on current Node) is detected too. Falls back to a bind test if the list cannot be read.
 function Test-PortInUse {
   param([Parameter(Mandatory)][int]$Port)
-  foreach ($addr in @([System.Net.IPAddress]::Loopback, [System.Net.IPAddress]::Any)) {
-    $l = $null
-    try { $l = New-Object System.Net.Sockets.TcpListener($addr, $Port); $l.Start() }
-    catch { return $true }
-    finally { if ($l) { $l.Stop() } }
+  try {
+    $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+    foreach ($l in $listeners) { if ($l.Port -eq $Port) { return $true } }
+    return $false
+  } catch {
+    foreach ($addr in @([System.Net.IPAddress]::Loopback, [System.Net.IPAddress]::Any)) {
+      $t = $null
+      try { $t = New-Object System.Net.Sockets.TcpListener($addr, $Port); $t.Start() }
+      catch { return $true }
+      finally { if ($t) { $t.Stop() } }
+    }
+    return $false
   }
-  return $false
+}
+
+# Resolves a command to something that can be run without script-execution permission: on Windows prefer the .cmd shim
+# (npm.cmd, npx.cmd) over npm.ps1, which a default Windows client policy blocks.
+function Get-ToolCommand {
+  param([Parameter(Mandatory)][string]$Name)
+  $c = Get-Command ($Name + '.cmd') -CommandType Application -ErrorAction SilentlyContinue
+  if (-not $c) { $c = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue }
+  if ($c) { return @($c)[0] }
+  return $null
 }
