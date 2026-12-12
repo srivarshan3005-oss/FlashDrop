@@ -25,6 +25,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        env:
+          # This repository uses SHA-256 Git object IDs. Configure git init
+          # itself; GIT_DEFAULT_HASH is not a Git configuration variable.
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: init.defaultObjectFormat
+          GIT_CONFIG_VALUE_0: sha256
         with:
           ref: ${{ github.ref }}
       - uses: actions/setup-node@v4
