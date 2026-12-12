@@ -43,7 +43,7 @@ jobs:
           test -f dist/sw.js
           test -f dist/manifest.webmanifest
           grep -q '/FlashDrop/assets/' dist/index.html
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: dist
 
