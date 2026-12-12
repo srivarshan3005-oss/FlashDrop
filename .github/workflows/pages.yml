@@ -33,8 +33,10 @@ jobs:
         run: npm ci
       - name: Type check
         run: npm run typecheck
-      - name: Build static PWA (no Worker URL or paid service required)
+      - name: Build static PWA with the deployed free signaling Worker
         run: npm run build
+        env:
+          VITE_SIGNALING_URL: https://flashdrop-signaling.srinithi3005.workers.dev
       - name: Validate GitHub Pages output
         run: |
           test -f dist/index.html
